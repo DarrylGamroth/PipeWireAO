@@ -1239,6 +1239,7 @@ static int impl_node_process(void *object)
 
 			if ((b = pop_queue(p, &p->queued)) != NULL) {
 				pw_log_trace_fp("%p: pop %d %p", impl, b->id, io);
+				filter_trace_add(impl, 'O', p, b, io);
 				io->buffer_id = b->id;
 				io->status = SPA_STATUS_HAVE_DATA;
 				res |= SPA_STATUS_HAVE_DATA;
@@ -2218,6 +2219,76 @@ int pw_filter_queue_buffer(void *port_data, struct pw_buffer *buffer)
 
 	pw_log_trace_fp("%p: queue buffer %d", p->filter, b->id);
 	return push_queue(p, &p->queued, b);
+}
+
+SPA_EXPORT
+int pw_filter_queue_ndarray(void *port_data, const void *data, uint32_t size,
+		int32_t stride, const struct spa_meta_header *header,
+		const struct spa_meta *metadata, uint64_t deadline_nsec,
+		uint64_t *handoff_nsec)
+{
+	struct port *port;
+	struct pw_buffer *buffer;
+	struct spa_buffer *spa;
+	struct spa_data *plane;
+	struct spa_meta_header *output_header;
+	struct spa_meta *record = NULL;
+	uint64_t now;
+	int result = 0, queued;
+
+	if (port_data == NULL || data == NULL || size == 0 || stride <= 0 ||
+	    size % (uint32_t)stride != 0 ||
+	    header == NULL || (metadata != NULL && (metadata->type == SPA_META_Header ||
+	    spa_meta_type_is_transport_owned(metadata->type) ||
+	    metadata->size == 0 || metadata->data == NULL)))
+		return -EINVAL;
+	port = SPA_CONTAINER_OF(port_data, struct port, user_data);
+	if (port->direction != SPA_DIRECTION_OUTPUT)
+		return -EINVAL;
+	if ((buffer = pw_filter_dequeue_buffer(port_data)) == NULL) {
+		if (handoff_nsec != NULL)
+			*handoff_nsec = pw_filter_get_nsec(NULL);
+		return -EAGAIN;
+	}
+	spa = buffer->buffer;
+	plane = spa->n_datas == 1 && spa->datas != NULL ? &spa->datas[0] : NULL;
+	output_header = spa_buffer_find_meta_data(spa, SPA_META_Header, sizeof(*header));
+	if (metadata != NULL)
+		record = spa_buffer_find_meta(spa, metadata->type);
+	if (plane == NULL || plane->data == NULL || plane->chunk == NULL ||
+	    !(plane->flags & SPA_DATA_FLAG_WRITABLE) ||
+	    (plane->type != SPA_DATA_MemPtr && plane->type != SPA_DATA_MemFd) ||
+	    plane->maxsize < size || output_header == NULL ||
+	    (metadata != NULL && (record == NULL || record->data == NULL ||
+	    record->size != metadata->size))) {
+		result = -ENOSPC;
+	} else if (!spa_meta_records_layout_validate(spa->metas, spa->n_metas)) {
+		result = -EINVAL;
+	} else {
+		for (uint32_t i = 0; i < spa->n_metas; i++)
+			if (!spa_meta_record_init(&spa->metas[i]))
+				result = -EINVAL;
+		if (result == 0) {
+			memmove(plane->data, data, size);
+			*output_header = *header;
+			if (record != NULL)
+				memcpy(record->data, metadata->data, metadata->size);
+		}
+	}
+	now = pw_filter_get_nsec(NULL);
+	if (handoff_nsec != NULL)
+		*handoff_nsec = now;
+	if (result == 0 && now >= deadline_nsec)
+		result = -ETIME;
+	if (result == 0) {
+		*plane->chunk = (struct spa_chunk) { .size = size, .stride = stride };
+	} else {
+		for (uint32_t i = 0; spa->datas != NULL && i < spa->n_datas; i++)
+			if (spa->datas[i].chunk != NULL)
+				*spa->datas[i].chunk = (struct spa_chunk) { .flags = SPA_CHUNK_FLAG_EMPTY };
+	}
+	queued = pw_filter_queue_buffer(port_data, buffer);
+	return queued < 0 ? queued : result;
 }
 
 SPA_EXPORT

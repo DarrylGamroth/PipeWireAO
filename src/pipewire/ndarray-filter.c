@@ -127,6 +127,7 @@ struct pw_ndarray_filter {
 	struct pw_ndarray_filter_events events;
 	void *user_data;
 	uint32_t flags;
+	const struct spa_io_clock *clock;
 
 	struct ndarray_port *ports;
 	uint32_t n_ports;
@@ -362,13 +363,17 @@ static int copy_port(struct ndarray_port *destination,
 	int res;
 
 	if (source == NULL || source->struct_size < sizeof(*source) ||
-	    (source->flags & ~PW_NDARRAY_FILTER_PORT_FLAG_PARAMETER) != 0 ||
+	    (source->flags & ~(PW_NDARRAY_FILTER_PORT_FLAG_PARAMETER |
+			       PW_NDARRAY_FILTER_PORT_FLAG_OPTIONAL_OUTPUT)) != 0 ||
 	    source->reserved != 0 ||
 	    (source->direction != SPA_DIRECTION_INPUT &&
 	     source->direction != SPA_DIRECTION_OUTPUT) ||
 	    ((source->flags & PW_NDARRAY_FILTER_PORT_FLAG_PARAMETER) &&
 	     (source->direction != SPA_DIRECTION_INPUT ||
 	      source->format.rate_denom != 0)) ||
+	    ((source->flags & PW_NDARRAY_FILTER_PORT_FLAG_OPTIONAL_OUTPUT) &&
+	     (source->direction != SPA_DIRECTION_OUTPUT ||
+	      !(destination->filter->flags & PW_NDARRAY_FILTER_FLAG_DRIVER_CLOCK))) ||
 	    (source->format.schema != NULL && source->format.schema[0] == '\0'))
 		return -EINVAL;
 	if ((res = valid_name(source->name)) < 0 ||
@@ -434,13 +439,18 @@ static int copy_config(struct pw_ndarray_filter *filter,
 		    PW_NDARRAY_FILTER_FLAG_OWNER_RUN_CONTROL |
 		    PW_NDARRAY_FILTER_FLAG_OWNER_PROPERTIES |
 		    PW_NDARRAY_FILTER_FLAG_OWNER_RESET_CONTROL |
-		    PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS)) != 0 ||
+		    PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS |
+		    PW_NDARRAY_FILTER_FLAG_DRIVER_CLOCK)) != 0 ||
 	    config->n_ports == 0 ||
 	    config->n_ports > PW_NDARRAY_FILTER_MAX_PORTS ||
 	    config->ports == NULL || config->events == NULL ||
 	    config->events->version != PW_VERSION_NDARRAY_FILTER_EVENTS ||
 	    config->events->process == NULL ||
 	    (config->remote_name != NULL && config->remote_name[0] == '\0'))
+		return -EINVAL;
+	if ((config->flags & PW_NDARRAY_FILTER_FLAG_DRIVER_CLOCK) &&
+	    (!(config->flags & PW_NDARRAY_FILTER_FLAG_INDEPENDENT_INPUTS) ||
+	     (config->flags & PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS)))
 		return -EINVAL;
 	if ((res = valid_name(config->node_name)) < 0)
 		return res;
@@ -1170,11 +1180,12 @@ static void dequeue_parameter(struct ndarray_port *port)
 		schedule_parameter(port, buffer);
 }
 
-static void process(void *data, struct spa_io_position *position SPA_UNUSED)
+static void process(void *data, struct spa_io_position *position)
 {
 	struct pw_ndarray_filter *filter = data;
 	bool ready = true, any_input = false;
 	bool fifo_inputs = filter->flags & PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS;
+	bool clocked = filter->flags & PW_NDARRAY_FILTER_FLAG_DRIVER_CLOCK;
 	uint32_t i, region = 0;
 	int res;
 
@@ -1199,8 +1210,16 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 			available = dequeue_fifo_input(filter, port);
 			buffer = filter->input_buffers[port->data_index];
 		} else {
+			if (clocked) {
+				buffer = filter->input_buffers[port->data_index];
+				available = filter->input_available[port->data_index];
+			}
 			while ((next = pw_filter_dequeue_buffer(
 					port->filter_port)) != NULL) {
+				if (clocked && data_buffer_absent(next)) {
+					pw_filter_queue_buffer(port->filter_port, next);
+					continue;
+				}
 				if (buffer != NULL)
 					pw_filter_queue_buffer(port->filter_port, buffer);
 				buffer = next;
@@ -1223,14 +1242,15 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 		if (buffer == NULL)
 			buffer = pw_filter_dequeue_buffer(filter->outputs[i]->filter_port);
 		filter->output_buffers[i] = buffer;
-		if (buffer == NULL)
+		if (buffer == NULL && !(filter->outputs[i]->flags &
+				PW_NDARRAY_FILTER_PORT_FLAG_OPTIONAL_OUTPUT))
 			ready = false;
 	}
 	if ((filter->flags & PW_NDARRAY_FILTER_FLAG_INDEPENDENT_INPUTS) &&
-	    filter->n_data_inputs > 0 && !any_input)
+	    filter->n_data_inputs > 0 && !any_input && !clocked)
 		ready = false;
 	if (!ready) {
-		if (!fifo_inputs)
+		if (!fifo_inputs && !clocked)
 			recycle_inputs(filter);
 		return;
 	}
@@ -1250,6 +1270,14 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 			goto error;
 	}
 	for (i = 0; i < filter->n_outputs; i++, region++) {
+		if (filter->output_buffers[i] == NULL) {
+			filter->n_buffer_regions[region] = 0;
+			filter->process_outputs[i] = (struct pw_ndarray_filter_buffer) {
+				.struct_size = sizeof(filter->process_outputs[i]),
+				.flags = PW_NDARRAY_FILTER_BUFFER_FLAG_OUTPUT_UNAVAILABLE,
+			};
+			continue;
+		}
 		if ((res = collect_buffer_regions(filter->output_buffers[i],
 				filter->outputs[i], true,
 				&filter->buffer_regions[region * MAX_BUFFER_REGIONS],
@@ -1262,7 +1290,8 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 	if ((res = validate_regions(filter)) < 0)
 		goto error;
 	for (i = 0; i < filter->n_outputs; i++)
-		if ((res = initialize_output_metadata(filter->outputs[i],
+		if (filter->output_buffers[i] != NULL &&
+		    (res = initialize_output_metadata(filter->outputs[i],
 				filter->output_buffers[i])) < 0)
 			goto error;
 
@@ -1271,11 +1300,13 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 			if (filter->input_available[i])
 				ingress_trace_add(filter, 'G', filter->data_inputs[i],
 						filter->input_buffers[i], 0);
+	filter->clock = position == NULL ? NULL : &position->clock;
 	filter->in_process = true;
 	res = filter->events.process(filter->user_data,
 			filter->process_inputs, filter->n_data_inputs,
 			filter->process_outputs, filter->n_outputs);
 	filter->in_process = false;
+	filter->clock = NULL;
 	if (fifo_inputs)
 		for (i = 0; i < filter->n_data_inputs; i++)
 			if (filter->input_available[i])
@@ -1287,13 +1318,14 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 		goto error;
 	}
 	for (i = 0; i < filter->n_outputs; i++)
-		if ((res = validate_completed_output(filter->outputs[i],
+		if (filter->output_buffers[i] != NULL &&
+		    (res = validate_completed_output(filter->outputs[i],
 				filter->output_buffers[i],
 				&filter->process_outputs[i])) < 0)
 			goto error;
 	for (i = 0; i < filter->n_outputs; i++) {
-		if (filter->process_outputs[i].flags &
-		    PW_NDARRAY_FILTER_BUFFER_FLAG_OUTPUT_UNAVAILABLE)
+		if (filter->output_buffers[i] == NULL || (filter->process_outputs[i].flags &
+		    PW_NDARRAY_FILTER_BUFFER_FLAG_OUTPUT_UNAVAILABLE))
 			continue;
 		commit_output(filter->outputs[i], filter->output_buffers[i],
 				&filter->process_outputs[i]);
@@ -1835,6 +1867,8 @@ static int invalidate_retained_buffer_on_data_loop(
 			PW_NDARRAY_FILTER_BUFFER_FLAG_OUTPUT_UNAVAILABLE;
 	removal->invalidated = invalidate_retained_buffer(removal->filter,
 			removal->port, removal->buffer);
+	if (removal->port->flags & PW_NDARRAY_FILTER_PORT_FLAG_OPTIONAL_OUTPUT)
+		removal->invalidated = false;
 	if (removal->invalidated)
 		removal->was_prepared = atomic_exchange_explicit(
 				&removal->filter->prepared, false,
@@ -2040,7 +2074,8 @@ int pw_ndarray_filter_new(const struct pw_ndarray_filter_config *config,
 			PW_KEY_NODE_DESCRIPTION, filter->node_name,
 			PW_KEY_MEDIA_TYPE, "Application",
 			PW_KEY_MEDIA_CATEGORY, "Filter",
-			PW_KEY_HEADER_PTS_CLOCK, "unavailable",
+			PW_KEY_HEADER_PTS_CLOCK, filter->flags & PW_NDARRAY_FILTER_FLAG_DRIVER_CLOCK ?
+				"monotonic" : "unavailable",
 			PW_KEY_HEADER_PTS_ABSOLUTE_CONVERSION, "unavailable",
 			PW_KEY_NODE_VIRTUAL, "true",
 			PW_KEY_NODE_PASSIVE, "true",
@@ -2057,6 +2092,10 @@ int pw_ndarray_filter_new(const struct pw_ndarray_filter_config *config,
 	}
 	if (filter->flags & PW_NDARRAY_FILTER_FLAG_OWNER_RUN_CONTROL)
 		pw_properties_set(properties, PW_AO_RUN_CONTROL_KEY_ENABLED, "true");
+	if (filter->flags & PW_NDARRAY_FILTER_FLAG_DRIVER_CLOCK) {
+		pw_properties_set(properties, PW_KEY_NODE_ALWAYS_PROCESS, "true");
+		pw_properties_set(properties, PW_KEY_NODE_GROUP, filter->node_name);
+	}
 	if (filter->flags & PW_NDARRAY_FILTER_FLAG_OWNER_RESET_CONTROL)
 		pw_properties_set(properties, PW_AO_RESET_CONTROL_KEY_ENABLED, "true");
 	filter->filter = pw_filter_new_simple(
@@ -2093,6 +2132,18 @@ int pw_ndarray_filter_new(const struct pw_ndarray_filter_config *config,
 error:
 	free_filter(filter);
 	return res;
+}
+
+SPA_EXPORT
+int pw_ndarray_filter_get_clock(const struct pw_ndarray_filter *filter,
+		struct spa_io_clock *clock)
+{
+	if (filter == NULL || clock == NULL)
+		return -EINVAL;
+	if (filter->clock == NULL)
+		return -ENODATA;
+	*clock = *filter->clock;
+	return SPA_FLAG_IS_SET(clock->flags, SPA_IO_CLOCK_FLAG_DISCONT);
 }
 
 SPA_EXPORT

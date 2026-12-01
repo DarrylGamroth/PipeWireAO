@@ -239,6 +239,18 @@ struct pw_buffer *pw_filter_dequeue_buffer(void *port_data);
 /** Submit a buffer for playback or recycle a buffer for capture. RT safe. */
 int pw_filter_queue_buffer(void *port_data, struct pw_buffer *buffer);
 
+/**
+ * Queue a packed ndarray on a mapped output port. The payload, Header and
+ * optional additional record must match its negotiated formats. Returns
+ * -EAGAIN without an available buffer and -ETIME after recycling an expired
+ * payload as an empty buffer. The optional handoff time uses CLOCK_MONOTONIC.
+ * The handoff does not establish receiver delivery. RT safe.
+ */
+int pw_filter_queue_ndarray(void *port_data, const void *data, uint32_t size,
+		int32_t stride, const struct spa_meta_header *header,
+		const struct spa_meta *metadata, uint64_t deadline_nsec,
+		uint64_t *handoff_nsec);
+
 /** Get a data pointer to the buffer data. RT safe. */
 void *pw_filter_get_dsp_buffer(void *port_data, uint32_t n_samples);
 

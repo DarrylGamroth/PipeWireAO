@@ -95,6 +95,12 @@ enum pw_ndarray_filter_flags {
 	 * for the ordinary PipeWire drain-to-latest policy.
 	 */
 	PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS = (1u << 5),
+	/**
+	 * Process on PipeWire driver cycles, including cycles without new input.
+	 * Requires independent inputs and excludes FIFO input admission.
+	 * The node name is its PipeWire group for driver selection.
+	 */
+	PW_NDARRAY_FILTER_FLAG_DRIVER_CLOCK = (1u << 6),
 };
 
 /** Static ndarray-filter Port roles. */
@@ -110,6 +116,8 @@ enum pw_ndarray_filter_port_flags {
 	 * cycle; it is recycled without invoking update_parameter().
 	 */
 	PW_NDARRAY_FILTER_PORT_FLAG_PARAMETER = (1u << 0),
+	/** A clocked output that may be unavailable without blocking other outputs. */
+	PW_NDARRAY_FILTER_PORT_FLAG_OPTIONAL_OUTPUT = (1u << 1),
 };
 
 /** Per-callback buffer state controlled by an output callback. */
@@ -264,6 +272,13 @@ struct pw_ndarray_filter_config {
 
 /** Opaque owner of one main loop, PipeWire filter, and copied declaration. */
 struct pw_ndarray_filter;
+
+/**
+ * Copy the current PipeWire driver clock from the process callback.
+ * Returns one on a driver discontinuity, zero otherwise, or negative errno.
+ */
+int pw_ndarray_filter_get_clock(const struct pw_ndarray_filter *filter,
+		struct spa_io_clock *clock);
 
 /** Construct an unconnected filter. Calls pw_init() once on success. */
 int pw_ndarray_filter_new(const struct pw_ndarray_filter_config *config,
