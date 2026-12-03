@@ -472,8 +472,11 @@ filter chain:
     links = [
         { output = "calibration:out" input = "slopes:pixels" }
     ]
-    inputs = [ "calibration:in" "slopes:reconstructor" ]
-    outputs = [ "slopes:slopes" "slopes:flux" ]
+    inputs = [
+        { name = image endpoint = "calibration:in" }
+        { name = reconstructor endpoint = "slopes:reconstructor" }
+    ]
+    outputs = [ { name = measurements endpoint = "slopes:slopes" } "slopes:flux" ]
 }
 ```
 
@@ -514,8 +517,18 @@ pw-cli load-module libpipewire-module-ndarray-filter-chain '{
 }'
 ```
 
-External graph inputs and outputs become ports named `node:port`. Parameter
-inputs also set the standard `port.control = true` property.
+Each entry in `inputs` or `outputs` exports one port. A string such as
+`"slopes:flux"` advertises the resolved `node:port` name. An object with
+`name` and `endpoint` advertises the supplied name as PipeWire's
+`port.name`. In the example a client links to `image`, `reconstructor`,
+`measurements`, and `slopes:flux`. Parameter inputs also set
+`port.control = true`.
+
+Each name must be a nonblank string, unique within its direction, and at
+most 511 bytes after decoding. Each endpoint can be exported once. A node
+name alone selects its sole port in that direction, counting parameter
+inputs with data inputs. Internal links, startup parameter bindings, and
+feedback bindings use the original `node:port` endpoints.
 
 ### Loading the current Calculon plugins
 

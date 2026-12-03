@@ -110,6 +110,8 @@ struct spa_fgn_link_info {
  * descriptor within that library. Nodes may contain a plugin-specific relaxed
  * SPA `config` object, which the host canonicalizes to standard JSON before
  * instance construction, and an initial runtime-only scalar `props` object.
+ * An input or output may be an endpoint string or an object with `name` and
+ * `endpoint` strings. Explicit names identify ports for external links.
  * The graph is acyclic. Linked ports have exactly matching formats, including
  * rates. Different external rates are admitted when a node explicitly
  * aggregates or otherwise conditionally publishes output. An optional
@@ -129,6 +131,12 @@ int spa_fgn_graph_get_port_format(const struct spa_fgn_graph *graph,
 /** Get borrowed configured-node and plugin-port information. */
 int spa_fgn_graph_get_port_info(const struct spa_fgn_graph *graph,
 		enum spa_direction direction, uint32_t port, const char **node_name,
+		const struct spa_fgn_port_info **info);
+
+/** Get the externally advertised name and underlying plugin port. Both are
+ * borrowed until graph destruction. Names are unique within a direction. */
+int spa_fgn_graph_get_external_port_info(const struct spa_fgn_graph *graph,
+		enum spa_direction direction, uint32_t port, const char **name,
 		const struct spa_fgn_port_info **info);
 
 /**

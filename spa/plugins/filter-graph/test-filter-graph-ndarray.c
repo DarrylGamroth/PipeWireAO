@@ -230,6 +230,94 @@ static void test_graph_inspection(const char *plugin)
 	spa_fgn_graph_free(graph);
 }
 
+static int scale_graph_with_exports(const char *plugin, const char *exports,
+		struct spa_fgn_graph **graph)
+{
+	char config[2048];
+	int len = snprintf(config, sizeof(config),
+			"{ nodes = [{ name = scale plugin = \"%s\" label = scale-f32 }] %s }",
+			plugin, exports);
+	assert(len > 0 && (size_t)len < sizeof(config));
+	return spa_fgn_graph_new(config, graph);
+}
+
+static void check_export(const struct spa_fgn_graph *graph, enum spa_direction direction,
+		uint32_t index, const char *name, const char *local_name, bool parameter)
+{
+	const struct spa_fgn_port_info *info, *local_info;
+	const char *external_name, *node_name;
+
+	assert(spa_fgn_graph_get_external_port_info(graph, direction, index, &external_name, &info) == 0);
+	assert(spa_streq(external_name, name));
+	assert(spa_fgn_graph_get_port_info(graph, direction, index, &node_name, &local_info) == 0);
+	assert(spa_streq(node_name, "scale") && info == local_info);
+	assert(spa_streq(info->name, local_name));
+	assert(!!(info->flags & SPA_FGN_PORT_FLAG_PARAMETER) == parameter);
+}
+
+static void test_named_exports(const char *plugin)
+{
+	const char *invalid[] = {
+		"inputs = [{name = image endpoint = \"scale:in\"} {name = image endpoint = \"scale:coefficients\"}]",
+		"inputs = [\"scale:0\" {name = \"scale:in\" endpoint = \"scale:coefficients\"}]",
+		"inputs = [{name = \"scale:coefficients\" endpoint = \"scale:in\"} \"scale:2\"]",
+		"outputs = [scale {name = other endpoint = \"scale:out\"}]",
+		"inputs = [{name = image endpoint = scale}]",
+		"inputs = [{name = image endpoint = \"scale:out\"}]",
+		"outputs = [{name = image}]",
+		"outputs = [{endpoint = scale}]",
+		"outputs = [{name = image endpoint = scale unknown = x}]",
+		"outputs = [{name = image name = image endpoint = scale}]",
+		"outputs = [{name = image endpoint = scale endpoint = scale}]",
+		"outputs = [{name = \" \\t\" endpoint = scale}]",
+		"outputs = [{name = image endpoint = \"\"}]",
+		"outputs = [{name = 5 endpoint = scale}]",
+		"outputs = [{name = 12345678901234567890123456789012345678901234567890"
+		"123456789012345678901234567890123456789012345678901234567890 endpoint = scale}]",
+		"outputs = [{name = \"image\\u0000other\" endpoint = scale}]",
+		"outputs = [{name = image endpoint = [scale]}]",
+		"outputs = [scale false]",
+	};
+	struct spa_fgn_graph *graph = NULL;
+	char name[2 * SPA_FGN_LOCAL_NAME_MAX + 3], exports[1024];
+
+	assert(scale_graph_with_exports(plugin,
+			"inputs = [{name = image endpoint = \"scale:in\"}"
+			"          {endpoint = \"scale:coefficients\" name = weights}]"
+			"outputs = [{name = image endpoint = scale}]", &graph) == 0);
+	assert(spa_fgn_graph_get_n_inputs(graph) == 2 && spa_fgn_graph_get_n_outputs(graph) == 1);
+	check_export(graph, SPA_DIRECTION_INPUT, 0, "image", "in", false);
+	check_export(graph, SPA_DIRECTION_INPUT, 1, "weights", "coefficients", true);
+	check_export(graph, SPA_DIRECTION_OUTPUT, 0, "image", "out", false);
+	spa_fgn_graph_free(graph);
+
+	assert(scale_graph_with_exports(plugin,
+			"inputs = [\"scale:2\" {\"\\u006e\\u0061me\" = \"camera frame\" endpoint = \"scale:in\"}]", &graph) == 0);
+	check_export(graph, SPA_DIRECTION_INPUT, 0, "scale:coefficients", "coefficients", true);
+	check_export(graph, SPA_DIRECTION_INPUT, 1, "camera frame", "in", false);
+	check_export(graph, SPA_DIRECTION_OUTPUT, 0, "scale:out", "out", false);
+	spa_fgn_graph_free(graph);
+
+	memset(name, 'x', sizeof(name) - 1);
+	name[sizeof(name) - 2] = '\0';
+	snprintf(exports, sizeof(exports), "outputs = [{name = \"%s\" endpoint = scale}]", name);
+	assert(scale_graph_with_exports(plugin, exports, &graph) == 0);
+	check_export(graph, SPA_DIRECTION_OUTPUT, 0, name, "out", false);
+	spa_fgn_graph_free(graph);
+	name[sizeof(name) - 2] = 'x';
+	name[sizeof(name) - 1] = '\0';
+	snprintf(exports, sizeof(exports), "outputs = [{name = \"%s\" endpoint = scale}]", name);
+	graph = NULL;
+	assert(scale_graph_with_exports(plugin, exports, &graph) == -ENOSPC);
+	assert(graph == NULL);
+
+	for (size_t i = 0; i < SPA_N_ELEMENTS(invalid); i++) {
+		graph = NULL;
+		assert(scale_graph_with_exports(plugin, invalid[i], &graph) < 0);
+		assert(graph == NULL);
+	}
+}
+
 static void test_graph_admission(const char *plugin)
 {
 	struct spa_fgn_graph *graph = NULL;
@@ -1636,6 +1724,7 @@ int main(int argc, char *argv[])
 	test_dense_executor();
 	test_graph_inspection(argv[1]);
 	test_graph_admission(argv[1]);
+	test_named_exports(argv[1]);
 	if (argc >= 4) test_independent_metadata(argv[1]);
 	if (argc >= 3) {
 		test_prepared_metadata(argv[2]);

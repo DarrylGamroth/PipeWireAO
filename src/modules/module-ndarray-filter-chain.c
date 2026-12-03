@@ -1558,21 +1558,18 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 	const struct spa_pod *params[SPA_FGN_MAX_METAS + 3];
 	struct pw_properties *properties;
 	struct port *port;
-	const char *node_name;
-	char name[512];
+	const char *name;
 	size_t size;
 	int32_t stride;
 	uint32_t n_params = 0;
 	int res;
 
-	if ((res = spa_fgn_graph_get_port_info(impl->graph, direction, index,
-			&node_name, &info)) < 0 ||
+	if ((res = spa_fgn_graph_get_external_port_info(impl->graph, direction, index,
+			&name, &info)) < 0 ||
 	    (res = spa_fgn_graph_get_port_format(impl->graph, direction, index,
 			&format)) < 0 ||
 	    (res = fgn_format_size(format, &size, &stride)) < 0)
 		return res;
-	if (spa_scnprintf(name, sizeof(name), "%s:%s", node_name, info->name) < 0)
-		return -ENOSPC;
 	properties = pw_properties_new(
 			PW_KEY_PORT_NAME, name,
 			PW_KEY_MEDIA_TYPE, "Application",
