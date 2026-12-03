@@ -2,9 +2,11 @@
 
 `libpipewire-module-ndarray-arrival-merge` exposes two or more named NDArray
 inputs and one NDArray output in a PipeWireAO core. Each input accepts a single
-link. The upstream nodes and downstream consumer can have separate graph
+link. The exclusive output uses reliable, synchronous buffer exchange with one
+consumer. The upstream nodes and downstream consumer can have separate graph
 owners. The links must share a driver island that runs graph cycles while the
-output is linked, including cycles between upstream arrivals.
+output is linked, including cycles between upstream arrivals. Deploy the module
+with the PipeWireAO library from the same build.
 
 ```ini
 context.modules = [
@@ -59,8 +61,10 @@ The queue holds a maximum of `queue.max-buffers` pending samples, in the
 range 1–1024 with a default of 32. One instance reserves up to 64 MiB for
 the queue payload and records at initialization. It copies samples into
 that storage and returns the upstream buffers during the same cycle.
-When an output buffer is unavailable, the module retains pending samples
-and admits arrivals until the queue fills. The next arrival at capacity
+When the consumer stalls, the reliable link retains any output already handed
+off, and the module retains pending samples and admits arrivals until the queue
+fills. Returned output buffers let the FIFO continue draining even after the
+upstream producers go idle. The next arrival at capacity
 fails the node with `ENOBUFS`. Restart the module after resolving the
 overload. Choose a driver cadence and queue capacity that cover the admitted
 aggregate arrival rate and burst depth.
@@ -73,8 +77,9 @@ output.
 
 The live tests use independent producer nodes in a private PipeWireAO
 context. They check declaration order across three consecutive ties, a
-staggered arrival, a burst drained after the sources go idle, and
-preservation of Header, acquisition identity, exposure timing, and an
-opaque record. A separate capacity-one run checks overflow and the
-observable node error. Run both with
+staggered arrival, and preservation of Header, acquisition identity,
+exposure timing, and an opaque record. A stalled-consumer run withholds
+consumption until after a nine-sample burst exceeds the four-buffer
+output pool, then checks ordered drain. A capacity-one run checks
+overflow and the observable node error. Run the tests with
 `meson test -C build 'pw-test-ndarray-arrival-merge*'`.

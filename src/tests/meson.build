@@ -363,6 +363,11 @@ test('pw-test-ndarray-arrival-merge-overflow', ndarray_arrival_merge,
   depends : ndarray_arrival_merge_deps,
   env : ndarray_arrival_merge_env,
 )
+test('pw-test-ndarray-arrival-merge-stall', ndarray_arrival_merge,
+  args : ['test-ndarray-arrival-merge.conf', 'stall'],
+  depends : ndarray_arrival_merge_deps,
+  env : ndarray_arrival_merge_env,
+)
 
 ndarray_filter_chain_props = executable(
   'pw-test-ndarray-filter-chain-props',

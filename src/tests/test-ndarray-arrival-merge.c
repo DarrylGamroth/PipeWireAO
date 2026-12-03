@@ -30,6 +30,7 @@ struct fixture {
 	atomic_uint_fast64_t start;
 	atomic_uint received;
 	atomic_uint cycles;
+	bool stall;
 };
 
 struct source {
@@ -120,7 +121,7 @@ static void produce(void *data, struct spa_io_position *position)
 static void consume(void *data, struct spa_io_position *position)
 {
 	struct fixture *fixture = data;
-	struct pw_buffer *pw_buffer = pw_filter_dequeue_buffer(fixture->sink.port);
+	struct pw_buffer *pw_buffer;
 	struct spa_buffer *buffer;
 	const struct spa_meta_header *header;
 	const struct spa_meta_acquisition_identity *identity;
@@ -134,6 +135,10 @@ static void consume(void *data, struct spa_io_position *position)
 	if (atomic_load_explicit(&fixture->start, memory_order_relaxed) == UINT64_MAX)
 		atomic_store_explicit(&fixture->start, position->clock.cycle + 12, memory_order_release);
 	atomic_fetch_add_explicit(&fixture->cycles, 1, memory_order_relaxed);
+	if (fixture->stall &&
+	    position->clock.cycle < atomic_load_explicit(&fixture->start, memory_order_relaxed) + 14)
+		return;
+	pw_buffer = pw_filter_dequeue_buffer(fixture->sink.port);
 	if (pw_buffer == NULL)
 		return;
 	value = atomic_load_explicit(&fixture->received, memory_order_relaxed) + 1;
@@ -279,11 +284,16 @@ int main(int argc, char *argv[])
 	struct pw_impl_module *module;
 	struct pw_impl_node *router, *first, *second, *sink;
 	char args[512];
-	bool overflow;
+	bool overflow, stall;
+	uint32_t cycles;
 
 	pw_init(&argc, &argv);
-	spa_assert_se(argc == 2 || (argc == 3 && spa_streq(argv[2], "overflow")));
-	overflow = argc == 3;
+	spa_assert_se(argc == 2 || argc == 3);
+	overflow = argc == 3 && spa_streq(argv[2], "overflow");
+	stall = argc == 3 && spa_streq(argv[2], "stall");
+	spa_assert_se(argc == 2 || overflow || stall);
+	fixture.stall = stall;
+	cycles = stall ? 46 : 32;
 	main_loop = pw_main_loop_new(NULL);
 	spa_assert_se(main_loop != NULL);
 	fixture.loop = pw_main_loop_get_loop(main_loop);
@@ -295,7 +305,7 @@ int main(int argc, char *argv[])
 			"element-type=U32_LE shape=[ 4 ] layout=row-major schema=" TEST_SCHEMA " rate=100/1 "
 			"metadata=[ { type=0x300 size=40 required=false } { type=0x301 size=24 required=false } "
 			"{ type=0x620 size=8 required=false } ] queue.max-buffers=%u",
-			overflow ? 1u : 4u);
+			overflow ? 1u : stall ? 16u : 4u);
 	module = pw_context_load_module(fixture.context, "libpipewire-module-ndarray-arrival-merge",
 			args, NULL);
 	spa_assert_se(module != NULL);
@@ -315,7 +325,7 @@ int main(int argc, char *argv[])
 	link_nodes(&fixture, first, 0, router, 0);
 	link_nodes(&fixture, router, 0, sink, 0);
 	for (uint32_t i = 0; i < 300 &&
-			atomic_load_explicit(&fixture.cycles, memory_order_relaxed) < 32 &&
+			atomic_load_explicit(&fixture.cycles, memory_order_relaxed) < cycles &&
 			pw_impl_node_get_info(router)->state != PW_NODE_STATE_ERROR; i++)
 		pw_loop_iterate(fixture.loop, 10);
 	fprintf(stderr, "NDArray arrival merge test: cycles=%u delivered=%u state=%s\n",
@@ -326,7 +336,7 @@ int main(int argc, char *argv[])
 		spa_assert_se(atomic_load(&fixture.received) >= 2);
 		spa_assert_se(atomic_load(&fixture.received) <= 3);
 	} else {
-		spa_assert_se(atomic_load(&fixture.cycles) >= 32);
+		spa_assert_se(atomic_load(&fixture.cycles) >= cycles);
 		spa_assert_se(atomic_load(&fixture.received) == 9);
 	}
 	pw_filter_destroy(fixture.sink.filter);

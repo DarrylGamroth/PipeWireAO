@@ -46,6 +46,12 @@ int pw_context_thaw_recalc_graph(struct pw_context *context SPA_UNUSED,
 	return -ENOTSUP;
 }
 
+void pw_impl_node_adjust_reliable_output_ports(struct pw_impl_node *node SPA_UNUSED,
+		int count SPA_UNUSED)
+{
+	spa_assert_not_reached();
+}
+
 struct source_capture {
 	struct spa_node node;
 	struct pw_node_activation *consumer_activation;

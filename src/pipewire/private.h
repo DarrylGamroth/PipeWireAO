@@ -1557,6 +1557,8 @@ int pw_impl_port_set_mix(struct pw_impl_port *port, struct spa_node *node, uint3
 
 int pw_impl_port_init_mix(struct pw_impl_port *port, struct pw_impl_port_mix *mix);
 bool pw_impl_port_has_reliable_peer(struct pw_impl_port *port);
+void pw_impl_node_adjust_reliable_output_ports(struct pw_impl_node *node, int count);
+void pw_impl_port_collect_reliable_output_return(struct pw_impl_port *port);
 int pw_impl_port_reuse_reliable_input(struct pw_impl_port *port);
 int pw_impl_port_publish_row_return(struct pw_impl_port *port);
 int pw_impl_port_reuse_row_output(struct pw_impl_port *port, bool release_local);

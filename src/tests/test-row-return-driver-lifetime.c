@@ -36,6 +36,9 @@ static void selected_target_port(struct spa_list *head, struct spa_list *item)
 #define spa_list_is_end(pos, head, member) \
 	(selected_target_port((head), &(pos)->member), &(pos)->member == (head))
 #undef PW_API_NODE_IMPL
+/* Retain the node function called by the separately compiled port methods. */
+void pw_impl_node_adjust_reliable_output_ports(struct pw_impl_node *node, int count)
+	__attribute__((externally_visible));
 #include "../pipewire/impl-node.c"
 
 struct pw_impl_port *test_alloc_target_port(struct pw_impl_node *node,

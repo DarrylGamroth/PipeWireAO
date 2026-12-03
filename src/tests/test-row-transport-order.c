@@ -416,6 +416,11 @@ bool pw_impl_port_has_reliable_peer(struct pw_impl_port *port SPA_UNUSED)
 	return false;
 }
 
+void pw_impl_port_collect_reliable_output_return(struct pw_impl_port *port SPA_UNUSED)
+{
+	spa_assert_not_reached();
+}
+
 int pw_impl_port_publish_row_return(struct pw_impl_port *port SPA_UNUSED)
 {
 	return 0;

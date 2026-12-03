@@ -118,6 +118,7 @@ struct impl {
 	struct {
 		struct spa_list mix_list;
 		uint64_t refcounted_drops;
+		bool collect_reliable_returns;
 	} rt;
 
 	struct spa_list param_list;
@@ -797,6 +798,33 @@ static int tee_process_reliable(void *object)
 		}
 	}
         return SPA_STATUS_HAVE_DATA | SPA_STATUS_NEED_DATA;
+}
+
+void pw_impl_port_collect_reliable_output_return(struct pw_impl_port *port)
+{
+	struct impl *impl = SPA_CONTAINER_OF(port, struct impl, this);
+	struct spa_io_buffers *io = &port->rt.io;
+	struct pw_impl_port_mix *mix;
+
+	if (!impl->rt.collect_reliable_returns || io->status != SPA_STATUS_NEED_DATA ||
+	    io->buffer_id != SPA_ID_INVALID ||
+	    spa_list_is_empty(&impl->rt.mix_list) ||
+	    impl->rt.mix_list.next != impl->rt.mix_list.prev)
+		return;
+
+	spa_list_for_each(mix, &impl->rt.mix_list, rt.link) {
+		struct spa_io_buffers *peer = mix->io[0];
+
+		/* The producer needs a return even when it has no fresh output to
+		 * exchange for it. The synchronous link has one shared IO slot. */
+		if (peer == mix->io[1] && !mix->row_transport &&
+		    peer->status == SPA_STATUS_NEED_DATA &&
+		    peer->buffer_id < port->buffers.n_buffers) {
+			io->buffer_id = peer->buffer_id;
+			peer->buffer_id = SPA_ID_INVALID;
+		}
+		break;
+	}
 }
 
 static int tee_process_refcount(void *object)
@@ -2042,6 +2070,7 @@ static int do_add_port(struct spa_loop *loop,
 		       bool async, uint32_t seq, const void *data, size_t size, void *user_data)
 {
         struct pw_impl_port *this = user_data;
+	struct impl *impl = SPA_CONTAINER_OF(this, struct impl, this);
 
 	pw_log_trace("%p: add port, added:%d", this, this->rt.added);
 
@@ -2052,6 +2081,11 @@ static int do_add_port(struct spa_loop *loop,
 		spa_list_append(&this->node->rt.input_mix, &this->rt.node_link);
 	else
 		spa_list_append(&this->node->rt.output_mix, &this->rt.node_link);
+	if (this->direction == PW_DIRECTION_OUTPUT && this->output_mode == OUTPUT_MODE_RELIABLE &&
+	    this->exclusive && !this->node->row_transport) {
+		impl->rt.collect_reliable_returns = true;
+		pw_impl_node_adjust_reliable_output_ports(this->node, 1);
+	}
 	this->rt.added = true;
 
 	return 0;
@@ -2328,9 +2362,14 @@ static int do_remove_port(struct spa_loop *loop,
 			  bool async, uint32_t seq, const void *data, size_t size, void *user_data)
 {
 	struct pw_impl_port *this = user_data;
+	struct impl *impl = SPA_CONTAINER_OF(this, struct impl, this);
 
 	pw_log_trace("%p: remove port, added:%d", this, this->rt.added);
 	if (this->rt.added) {
+		if (impl->rt.collect_reliable_returns) {
+			pw_impl_node_adjust_reliable_output_ports(this->node, -1);
+			impl->rt.collect_reliable_returns = false;
+		}
 		spa_list_remove(&this->rt.node_link);
 		this->rt.added = false;
 	}

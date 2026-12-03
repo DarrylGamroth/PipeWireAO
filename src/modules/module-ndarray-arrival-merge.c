@@ -385,7 +385,8 @@ static void *add_port(struct impl *impl, enum pw_direction direction,
 		}
 	}
 	props = pw_properties_new(PW_KEY_PORT_NAME, name, PW_KEY_MEDIA_TYPE, "Application",
-			PW_KEY_PORT_EXCLUSIVE, direction == PW_DIRECTION_INPUT ? "true" : "false",
+			PW_KEY_PORT_EXCLUSIVE, "true",
+			PW_KEY_PORT_OUTPUT_MODE, direction == PW_DIRECTION_OUTPUT ? "reliable" : NULL,
 			NULL);
 	if (props == NULL)
 		return NULL;

@@ -86,6 +86,7 @@ struct impl {
 	char *group;
 	char *link_group;
 	char *sync_group;
+	uint32_t reliable_output_ports;	/* data-loop owned */
 };
 
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
@@ -1919,6 +1920,13 @@ static void flush_reliable_retry(struct pw_impl_node *node)
 	}
 }
 
+void pw_impl_node_adjust_reliable_output_ports(struct pw_impl_node *node, int count)
+{
+	struct impl *impl = SPA_CONTAINER_OF(node, struct impl, this);
+
+	impl->reliable_output_ports += count;
+}
+
 /* The main processing entry point of a node. This is called from the data-loop and usually
  * as a result of signaling the eventfd of the node.
  *
@@ -1927,6 +1935,7 @@ static void flush_reliable_retry(struct pw_impl_node *node)
 static inline int process_node(void *data, uint64_t nsec)
 {
 	struct pw_impl_node *this = data;
+	struct impl *impl = SPA_CONTAINER_OF(this, struct impl, this);
 	struct pw_impl_port *p;
 	struct pw_node_activation *a = this->rt.target.activation;
 	struct spa_system *data_system = this->rt.target.system;
@@ -1971,6 +1980,10 @@ static inline int process_node(void *data, uint64_t nsec)
 		/* process input mixers */
 		spa_list_for_each(p, &this->rt.input_mix, rt.node_link)
 			spa_node_process_fast(p->mix);
+
+		if (SPA_UNLIKELY(impl->reliable_output_ports > 0))
+			spa_list_for_each(p, &this->rt.output_mix, rt.node_link)
+				pw_impl_port_collect_reliable_output_return(p);
 
 		/* process the actual node */
 		status = spa_node_process_fast(this->node);
