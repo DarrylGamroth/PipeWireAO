@@ -66,13 +66,12 @@ process lifetime MUST set `SPA_FGN_PLUGIN_FLAG_RETAIN_LIBRARY`. The host MUST
 then keep that library mapped until process termination. Such a plugin MUST
 bound retained registry state per mapped library, not per graph or instance.
 
-ABI-v7 includes an append-only descriptor extension. Descriptor growth MUST be
-append-only and gated by `struct_size`. The
-host MUST accept the original descriptor prefix ending after `process()` and
-MUST NOT read an appended callback from a shorter descriptor. A descriptor
-that contains the appended process-thread preparation field remains ABI v7;
-the field is optional and a null value has the same behavior as the original
-prefix.
+Descriptor growth MUST be append-only and gated by `struct_size`. The host
+MUST accept ABI-v8 descriptors with the original descriptor prefix ending
+after `process()` and MUST only read a tail field when its complete size fits.
+The process-thread preparation and prepared-metadata callbacks are optional.
+The ABI-v8 `process_flags` field is optional and defaults to zero when absent.
+The host MUST reject descriptors that advertise unknown bits in that field.
 
 ### FGN-FORMAT-001 — Exact per-port ndarray meaning
 
@@ -278,6 +277,11 @@ conditional. This explicit rate transition describes artifact cadence; the
 host MUST NOT imply resampling, interpolation, or a hidden time-domain
 conversion.
 
+The module option `graph.rate=N/D` specifies a positive rational media rate
+in Hz for external data ports whose plugin format omits a rate. The adapter
+MUST offer the reduced fraction and accept equivalent positive fractions on those ports. Sparse parameter
+ports and ports with explicit plugin rates MUST keep their declared formats.
+
 A plugin with a conditional output MAY successfully defer that artifact by
 leaving its completed size zero. The host MUST skip a downstream node whose
 required input is absent and MUST leave that node's outputs absent. An optional
@@ -309,15 +313,35 @@ retention and cleanup in the PipeWire adapter.
 
 The host MUST validate the complete external buffer set before invoking any
 plugin. If a plugin fails after graph execution begins, the host MUST leave
-every external output size zero. The host does not roll back workspaces,
-internal buffers, or state already changed by earlier plugin callbacks in that
-cycle. A decomposition whose scientific contract requires whole-operation
-rollback MUST remain one atomic algorithm or add a separately specified
+every admitted external output size zero. A descriptor that advertises
+`SPA_FGN_PROCESS_FLAG_SAMPLE_REJECTION` MAY return `SPA_FGN_SAMPLE_REJECTED`
+from its node callback when the current sample is unusable. The rejecting
+node MUST leave every output size zero and preserve output offsets. Without
+that descriptor flag, `-ENODATA` remains a fatal processing error. Hosts
+predating the flag also treat `-ENODATA` as fatal.
+
+On explicit sample rejection the graph MUST stop before invoking any remaining
+nodes, clear every admitted external output size, and return
+`SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED`. The graph MUST also report
+`SPA_FGN_PROCESS_RESULT_PROPS_CHANGED` when a property revision or cycle-start
+transaction would have set it on a completed cycle, including changes made by
+the rejecting node. The PipeWire adapter MUST return the consumed inputs,
+retain all dequeued output buffers for a later call, suppress feedback commits,
+and handle property publication and parameter retries as on a completed cycle.
+Conditional output deferral continues to follow FGN-EXEC-001.
+
+Cycle-start property and parameter adoption, workspaces, internal buffers, and
+state already changed by node callbacks remain in place after failure or rejection.
+A decomposition whose scientific contract requires whole-operation rollback
+MUST remain one atomic algorithm or add a separately specified
 prepare/commit/abort processing protocol before replacing it.
 
 Verification intent: verify pre-callback buffer rejection and zero external
-output sizes after a numerical failure; inspect stateful decompositions and
-retain fused implementations wherever rollback equivalence is required.
+output sizes after a numerical failure. Verify flagged and unflagged
+`-ENODATA`, malformed rejection output, property changes, prior state,
+withheld downstream work, and successful continuation on the same buffers.
+Inspect stateful decompositions and retain fused implementations wherever
+rollback equivalence is required.
 
 ### FGN-RT-001 — Repeated graph path
 

@@ -379,7 +379,7 @@ int main(int argc, char *argv[])
 	struct spa_pod_builder builder;
 	struct spa_pod *params[3];
 	struct timespec deadline = { .tv_sec = 10 };
-	const struct spa_ndarray_info format = SPA_NDARRAY_INFO_INIT(
+	struct spa_ndarray_info format = SPA_NDARRAY_INFO_INIT(
 		.element_type = SPA_ELEMENT_TYPE_F32_LE,
 		.layout = SPA_NDARRAY_LAYOUT_ROW_MAJOR,
 		.n_dimensions = 1, .shape = { 1 });
@@ -394,6 +394,7 @@ int main(int argc, char *argv[])
 		data.target_frames = 1;
 	} else if (spa_streq(argv[2], "unstable-snapshot")) {
 		data.mode = TEST_UNSTABLE_SNAPSHOT;
+		format.rate = SPA_FRACTION(25, 2);
 		data.filter_name = "ndarray-unstable-props-filter";
 		data.target_frames = 2;
 	} else if (spa_streq(argv[2], "teardown")) {
@@ -441,7 +442,7 @@ int main(int argc, char *argv[])
 			"inputs = [ \"scale:in\" ] outputs = [ ] }", argv[1]) > 0);
 	else
 		spa_assert_se(asprintf(&args,
-			"node.name = ndarray-unstable-props-filter "
+			"node.name = ndarray-unstable-props-filter graph.rate=50/4 "
 			"filter.graph = { nodes = [ { type = ndarray name = unstable "
 			"plugin = \"%s\" label = recovering-properties } ] "
 			"inputs = [ \"unstable:in\" ] outputs = [ ] }", argv[1]) > 0);

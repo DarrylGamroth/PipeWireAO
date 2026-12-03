@@ -227,11 +227,13 @@ int spa_fgn_graph_prepare_process_thread(struct spa_fgn_graph *graph);
 int spa_fgn_graph_deactivate(struct spa_fgn_graph *graph);
 int spa_fgn_graph_reset(struct spa_fgn_graph *graph);
 
-/** Successful graph-process result flags. */
+/** Nonnegative graph-process result flags. */
 enum spa_fgn_process_result {
 	SPA_FGN_PROCESS_RESULT_NONE = 0,
 	/** At least one externally visible property value changed. */
 	SPA_FGN_PROCESS_RESULT_PROPS_CHANGED = (1u << 0),
+	/** A plugin rejected this sample. No output may be published. */
+	SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED = (1u << 1),
 };
 
 /**
@@ -242,9 +244,10 @@ enum spa_fgn_process_result {
  * its corresponding count is zero. A successful external output has its exact
  * completed size; an output downstream of a deferred conditional output has
  * size zero and must not be published by the caller. The caller may retain
- * that unpublished output buffer for a later graph cycle. A processing error
- * clears external output sizes but does not roll back state already changed by
- * an earlier node.
+ * that unpublished output buffer for a later graph cycle. A rejected sample
+ * clears all external output sizes, and the caller may reuse those output
+ * buffers on the next cycle. Rejection and processing errors leave state
+ * already changed by callbacks or cycle-start publication in place.
  */
 int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 		struct spa_buffer *const inputs[], uint32_t n_inputs,

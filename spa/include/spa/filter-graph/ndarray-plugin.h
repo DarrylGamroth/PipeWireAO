@@ -50,6 +50,15 @@ enum spa_fgn_plugin_flag {
 	SPA_FGN_PLUGIN_FLAG_RETAIN_LIBRARY = (1u << 0),
 };
 
+/** Optional process semantics advertised by a plugin descriptor. */
+enum spa_fgn_process_flag {
+	SPA_FGN_PROCESS_FLAG_NONE = 0,
+	SPA_FGN_PROCESS_FLAG_SAMPLE_REJECTION = (1u << 0),
+};
+
+/** Node process() result for explicit whole-sample rejection with the flag set. */
+#define SPA_FGN_SAMPLE_REJECTED (-ENODATA)
+
 /** Descriptor flags for a plugin port. */
 enum spa_fgn_port_flag {
 	SPA_FGN_PORT_FLAG_NONE = 0,
@@ -367,7 +376,11 @@ struct spa_fgn_descriptor {
 	 * only after successful processing. It leaves the completed size zero on
 	 * failure. An output declared with SPA_FGN_PORT_FLAG_CONDITIONAL may also
 	 * leave its completed size zero on success to defer publication. A
-	 * non-conditional output must be complete whenever this callback runs.
+	 * non-conditional output must be complete on success.
+	 * With SPA_FGN_PROCESS_FLAG_SAMPLE_REJECTION set, the callback may return
+	 * SPA_FGN_SAMPLE_REJECTED to discard the entire graph sample. It must
+	 * preserve all output offsets and leave all completed sizes zero. The
+	 * graph skips all remaining nodes and clears every external output size.
 	 * Parameter-port entries are present in the input
 	 * array with a NULL buffer; process() uses the plugin-owned active state
 	 * previously published by commit_parameter().
@@ -415,6 +428,9 @@ struct spa_fgn_descriptor {
 	 */
 	int (*get_port_metadata)(void *instance, uint32_t port,
 			const struct spa_meta_requirement **metas, uint32_t *n_metas);
+
+	/** Optional ABI-v8 tail mask of enum spa_fgn_process_flag. Defaults to zero. */
+	uint32_t process_flags;
 };
 
 /** Size of the original ABI-v7 descriptor prefix. */
@@ -437,6 +453,15 @@ static inline bool spa_fgn_descriptor_has_get_port_metadata(
 	return descriptor != NULL && descriptor->struct_size >=
 		offsetof(struct spa_fgn_descriptor, get_port_metadata) +
 		sizeof(descriptor->get_port_metadata);
+}
+
+/** Whether an ABI-v8 descriptor contains the optional process flags. */
+static inline bool spa_fgn_descriptor_has_process_flags(
+		const struct spa_fgn_descriptor *descriptor)
+{
+	return descriptor != NULL && descriptor->struct_size >=
+		offsetof(struct spa_fgn_descriptor, process_flags) +
+		sizeof(descriptor->process_flags);
 }
 
 /** Interface returned by one shared library. */

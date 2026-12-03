@@ -636,6 +636,88 @@ static int64_t get_long_property(struct spa_fgn_graph *graph, const char *wanted
 	return INT64_MIN;
 }
 
+static void test_sample_rejection(const char *plugin)
+{
+	const struct {
+		const char *label;
+		int expected;
+	} cases[] = {
+		{ "reject-marker-f32", SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED |
+					SPA_FGN_PROCESS_RESULT_PROPS_CHANGED },
+		{ "legacy-reject-marker-f32", -ENODATA },
+		{ "unflagged-reject-marker-f32", -ENODATA },
+		{ "unknown-process-flags", -ENOTSUP },
+	};
+	uint32_t i, j;
+
+	for (i = 0; i < SPA_N_ELEMENTS(cases); i++) {
+		struct spa_fgn_graph *graph = NULL;
+		struct test_buffer input, upstream, rejected, downstream, independent;
+		struct spa_buffer *inputs[] = { &input.buffer };
+		struct spa_buffer *outputs[] = { &upstream.buffer, &rejected.buffer,
+				&downstream.buffer, &independent.buffer };
+		char config[4096];
+		int res;
+
+		res = snprintf(config, sizeof(config),
+			"{ nodes = ["
+			" { type = ndarray name = upstream plugin = \"%s\" label = stateful-pass-f32 }"
+			" { type = ndarray name = reject plugin = \"%s\" label = %s }"
+			" { type = ndarray name = downstream plugin = \"%s\" label = stateful-pass-f32 }"
+			" { type = ndarray name = independent plugin = \"%s\" label = stateful-pass-f32 }"
+			"] links = ["
+			" { output = \"upstream:out\" input = \"reject:in\" }"
+			" { output = \"reject:out\" input = \"downstream:in\" }"
+			" { output = \"upstream:out\" input = \"independent:in\" }"
+			"] inputs = [ \"upstream:in\" ]"
+			" outputs = [ \"upstream:out\" \"reject:out\" \"downstream:out\" \"independent:out\" ] }",
+			plugin, plugin, cases[i].label, plugin, plugin);
+		assert(res > 0 && (size_t)res < sizeof(config));
+		if (cases[i].expected == -ENOTSUP) {
+			assert(spa_fgn_graph_new(config, &graph) == -ENOTSUP);
+			assert(graph == NULL);
+			continue;
+		}
+		assert(spa_fgn_graph_new(config, &graph) == 0);
+		assert(spa_fgn_graph_activate(graph) == 0);
+		init_buffer(&input);
+		init_buffer(&upstream);
+		init_buffer(&rejected);
+		init_buffer(&downstream);
+		init_buffer(&independent);
+		rejected.chunk.offset = sizeof(float);
+		input.header.flags = SPA_META_HEADER_FLAG_MARKER;
+		assert(spa_fgn_graph_process(graph, inputs, 1, outputs, 4) == cases[i].expected);
+		assert(upstream.chunk.size == 0);
+		assert(rejected.chunk.size == 0 && rejected.chunk.offset == sizeof(float));
+		assert(downstream.chunk.size == 0);
+		assert(independent.chunk.size == 0 && independent.values[0] == 0.0f);
+		assert(upstream.values[0] == 1.0f);
+		if (cases[i].expected >= 0) {
+			assert(get_long_property(graph, "reject:value") == 1);
+			input.header.flags = 0;
+			assert(spa_fgn_graph_process(graph, inputs, 1, outputs, 4) == 0);
+			assert(rejected.chunk.offset == sizeof(float));
+			assert(rejected.values[1] == 2.0f);
+			assert(downstream.chunk.size == 4 * sizeof(float));
+			assert(independent.chunk.size == 4 * sizeof(float) && independent.values[0] == 3.0f);
+			for (j = 0; j < 4; j++)
+				assert(downstream.values[j] == 3.0f);
+
+			input.header.flags = SPA_META_HEADER_FLAG_MARKER | SPA_META_HEADER_FLAG_CORRUPTED;
+			assert(spa_fgn_graph_process(graph, inputs, 1, outputs, 4) == -EMSGSIZE);
+			assert(upstream.chunk.size == 0 && rejected.chunk.size == 0 &&
+					downstream.chunk.size == 0 && independent.chunk.size == 0);
+			input.header.flags = SPA_META_HEADER_FLAG_MARKER | SPA_META_HEADER_FLAG_DISCONT;
+			assert(spa_fgn_graph_process(graph, inputs, 1, outputs, 4) == -EINVAL);
+			assert(upstream.chunk.size == 0 && rejected.chunk.size == 0 &&
+					downstream.chunk.size == 0 && independent.chunk.size == 0);
+		}
+		assert(spa_fgn_graph_deactivate(graph) == 0);
+		spa_fgn_graph_free(graph);
+	}
+}
+
 struct publication_stress {
 	struct spa_fgn_graph *graph;
 	struct test_buffer *parameter;
@@ -1730,6 +1812,7 @@ int main(int argc, char *argv[])
 		test_prepared_metadata(argv[2]);
 		check_failed_property_snapshot(argv[2]);
 		test_process_failure_state_boundary(argv[2]);
+		test_sample_rejection(argv[2]);
 	}
 	if (argc == 4 && spa_streq(argv[3], "conditional"))
 		test_conditional_outputs(argv[1]);
