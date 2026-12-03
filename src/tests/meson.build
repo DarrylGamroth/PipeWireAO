@@ -341,6 +341,34 @@ test(
   timeout: 30,
 )
 
+ndarray_arrival_merge = executable(
+  'pw-test-ndarray-arrival-merge',
+  'test-ndarray-arrival-merge.c',
+  dependencies : [pipewire_dep],
+)
+ndarray_arrival_merge_env = environment()
+ndarray_arrival_merge_env.set('PIPEWIREAO_CONFIG_DIR', meson.current_source_dir())
+ndarray_arrival_merge_env.set('PIPEWIREAO_SPA_PLUGIN_DIR', spa_dep.get_variable('plugindir'))
+ndarray_arrival_merge_env.set('PIPEWIREAO_MODULE_DIR', pipewire_dep.get_variable('moduledir'))
+ndarray_arrival_merge_deps = [spa_support_lib, pipewire_module_ndarray_arrival_merge,
+    pipewire_module_scheduler_v1, pipewire_module_protocol_native, pipewire_module_access,
+    pipewire_module_spa_node_factory, pipewire_module_client_node]
+test('pw-test-ndarray-arrival-merge', ndarray_arrival_merge,
+  args : ['test-ndarray-arrival-merge.conf'],
+  depends : ndarray_arrival_merge_deps,
+  env : ndarray_arrival_merge_env,
+)
+test('pw-test-ndarray-arrival-merge-overflow', ndarray_arrival_merge,
+  args : ['test-ndarray-arrival-merge.conf', 'overflow'],
+  depends : ndarray_arrival_merge_deps,
+  env : ndarray_arrival_merge_env,
+)
+test('pw-test-ndarray-arrival-merge-stall', ndarray_arrival_merge,
+  args : ['test-ndarray-arrival-merge.conf', 'stall'],
+  depends : ndarray_arrival_merge_deps,
+  env : ndarray_arrival_merge_env,
+)
+
 ndarray_filter_chain_props = executable(
   'pw-test-ndarray-filter-chain-props',
   'test-ndarray-filter-chain-props.c',

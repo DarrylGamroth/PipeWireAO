@@ -23,6 +23,7 @@ module_sources = [
   'module-metadata.c',
   'module-netjack2-driver.c',
   'module-netjack2-manager.c',
+  'module-ndarray-arrival-merge.c',
   'module-ndarray-filter-chain.c',
   'module-parametric-equalizer.c',
   'module-pipe-tunnel.c',
@@ -88,6 +89,13 @@ if get_option('audioconvert').allowed()
     dependencies : [spa_dep, mathlib, dl_lib, pipewire_dep],
   )
 endif
+
+pipewire_module_ndarray_arrival_merge = shared_library('pipewire-module-ndarray-arrival-merge',
+  'module-ndarray-arrival-merge.c',
+  dependencies : [spa_dep, pipewire_dep],
+  install : true,
+  install_dir : modules_install_dir,
+)
 
 pipewire_module_ndarray_filter_chain = shared_library('pipewire-module-ndarray-filter-chain',
   [ 'module-ndarray-filter-chain.c' ],
