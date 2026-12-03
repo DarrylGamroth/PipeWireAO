@@ -14,10 +14,10 @@ implementation_state = "implemented"
 implementation_links = ["spa/include/spa/filter-graph/ndarray-plugin.h", "spa/include/spa/filter-graph/ndarray-executor.h", "spa/plugins/filter-graph/filter-graph-ndarray.c"]
 evidence_state = "partial"
 evidence_links = ["spa/plugins/filter-graph/test-filter-graph-ndarray.c", "spa/plugins/filter-graph/test-filter-graph-ndarray-retain.c", "spa/plugins/filter-graph/benchmark-filter-graph-ndarray-revolt-classic.c"]
-verified_revision = "ABI-v7 retained-registry test against d63bd9e08 plus the test change, 2026-09-08"
-verified_environment = "C11 and Rust 1.97.1 on Linux x86_64; retained C plugin repeated under ASan, UBSan, and LeakSanitizer"
+verified_revision = "ABI-v7 retained-registry test against d63bd9e08 plus the test change, 2026-09-08; ABI-v8 process flags against 26526fbba52f plus the sample rejection change"
+verified_environment = "C11 and Rust 1.97.1 on Linux x86_64; retained C plugin repeated under ASan, UBSan, and LeakSanitizer; ABI-v8 process flags tested with GCC 14.2.0 and Meson/Ninja on Linux x86_64"
 verified_surfaces = ["C", "Rust"]
-verified_obligations = ["ABI-v7 C/Rust layout", "ABI loader rejection", "original descriptor-prefix loading", "optional appended lifecycle field", "descriptor lifetime", "loader rejection", "declared process-lifetime retention"]
+verified_obligations = ["ABI-v7 C/Rust layout", "ABI loader rejection", "original descriptor-prefix loading", "optional appended lifecycle field", "descriptor lifetime", "loader rejection", "declared process-lifetime retention", "ABI-v8 process_flags gated by struct_size", "unknown process flags rejected"]
 
 [[requirements]]
 id = "FGN-CONFIG-001"
@@ -207,15 +207,15 @@ parent_or_rationale = "Do not imply scheduling semantics the synchronous host do
 owner = "FGN graph host"
 applicability = "mandatory"
 claimed_surfaces = ["C graph host"]
-closure_obligations = ["topological ready execution", "cycle rejection", "exact linked rates", "one external activation rate", "explicit conditional rate transition", "required-consumer skip", "no implicit conversion", "explicit feedback-delay gate"]
+closure_obligations = ["topological ready execution", "cycle rejection", "exact linked rates", "external data port media rate", "one external activation rate", "explicit conditional rate transition", "required-consumer skip", "no implicit conversion", "explicit feedback-delay gate"]
 implementation_state = "implemented"
 implementation_links = ["spa/include/spa/filter-graph/ndarray-plugin.h", "spa/include/spa/filter-graph/filter-graph-ndarray.h", "spa/plugins/filter-graph/filter-graph-ndarray.c", "src/modules/module-ndarray-filter-chain.c"]
 evidence_state = "partial"
-evidence_links = ["spa/plugins/filter-graph/test-filter-graph-ndarray.c", "spa/plugins/filter-graph/benchmark-filter-graph-ndarray-row.c", "spa/plugins/filter-graph/benchmark-filter-graph-ndarray-revolt-classic.c", "../calculon-algorithms/crates/calculon-fgn/tests/algorithm_declaration_graph.c", "../calculon-algorithms/scripts/test_fgn_declaration.py", "../calculon-algorithms/scripts/qualify_fgn_revolt_classic.py"]
+evidence_links = ["src/tests/test-ndarray-filter-chain-props.c", "spa/plugins/filter-graph/test-filter-graph-ndarray.c", "spa/plugins/filter-graph/benchmark-filter-graph-ndarray-row.c", "spa/plugins/filter-graph/benchmark-filter-graph-ndarray-revolt-classic.c", "../calculon-algorithms/crates/calculon-fgn/tests/algorithm_declaration_graph.c", "../calculon-algorithms/scripts/test_fgn_declaration.py", "../calculon-algorithms/scripts/qualify_fgn_revolt_classic.py"]
 verified_revision = "ABI-v7 fixed-executor working trees, 2026-08-28"
 verified_environment = "C11 and Rust 1.97.1 on Linux x86_64"
 verified_surfaces = ["C graph host"]
-verified_obligations = ["topological ready execution", "cycle rejection", "exact linked rates", "one external activation rate", "conditional block-to-frame rate transition", "required-consumer skip", "no implicit rate conversion"]
+verified_obligations = ["topological ready execution", "cycle rejection", "exact linked rates", "external data port media rate", "one external activation rate", "conditional block-to-frame rate transition", "required-consumer skip", "no implicit rate conversion"]
 remaining_gaps = ["The direct graph host proves conditional skip and rate transition. A live PipeWire client has not yet driven deferred output retention through completion.", "No explicit unit-delay operation with initial-value, metadata, reset, and failure semantics is admitted; feedback-dependent decompositions remain atomic."]
 
 [[requirements]]
@@ -224,17 +224,17 @@ source = "doc/dox/internals/filter-graph-ndarray.md"
 parent_or_rationale = "Do not substitute a partial graph result for an atomic scientific operation"
 owner = "FGN graph host and deployment design"
 applicability = "mandatory"
-claimed_surfaces = ["C graph host", "Calculon decompositions"]
-closure_obligations = ["pre-callback admission", "external output invalidation", "explicit no-rollback boundary", "fused retention where required"]
+claimed_surfaces = ["C graph host", "PipeWire module", "Calculon decompositions"]
+closure_obligations = ["pre-callback admission", "external output invalidation", "descriptor opt-in for sample rejection", "fatal unflagged errno and malformed rejection", "skip remaining nodes", "property changes on rejection", "input recycling and output retention", "suppress feedback commits", "explicit no-rollback boundary", "fused retention where required"]
 implementation_state = "implemented"
-implementation_links = ["spa/plugins/filter-graph/filter-graph-ndarray.c", "../calculon-algorithms/crates/calculon-algorithms/src/algorithms/control/closed_loop_correction.rs", "../calculon-algorithms/crates/calculon-algorithms/src/composites/deformable_mirror_command.rs"]
+implementation_links = ["spa/include/spa/filter-graph/ndarray-plugin.h", "spa/include/spa/filter-graph/filter-graph-ndarray.h", "spa/plugins/filter-graph/filter-graph-ndarray.c", "src/modules/module-ndarray-filter-chain.c", "../calculon-algorithms/crates/calculon-algorithms/src/algorithms/control/closed_loop_correction.rs", "../calculon-algorithms/crates/calculon-algorithms/src/composites/deformable_mirror_command.rs"]
 evidence_state = "partial"
 evidence_links = ["spa/plugins/filter-graph/test-filter-graph-ndarray.c", "../calculon-algorithms/crates/calculon-fgn/tests/algorithm_declaration_graph.c"]
-verified_revision = "ABI-v7 fixed-executor working trees, 2026-08-28"
-verified_environment = "C11 and Rust 1.97.1 on Linux x86_64"
+verified_revision = "ABI-v7 fixed-executor working trees, 2026-08-28; ABI-v8 process flags against 26526fbba52f plus the sample rejection change"
+verified_environment = "C11 and Rust 1.97.1 on Linux x86_64; ABI-v8 sample rejection exercised with GCC 14.2.0 and Meson/Ninja on Linux x86_64"
 verified_surfaces = ["C graph host", "Calculon deployment design"]
-verified_obligations = ["pre-callback admission", "external output invalidation", "explicit no-rollback boundary", "fused retention where required"]
-remaining_gaps = ["No stateful downstream-failure fixture measures the retained earlier-node state, and no prepare/commit/abort processing protocol exists."]
+verified_obligations = ["pre-callback admission", "external output invalidation", "descriptor opt-in for sample rejection", "fatal unflagged errno and malformed rejection", "skip remaining nodes", "property changes on rejection", "continue using the same output buffers", "retained earlier-node state on rejection and failure", "explicit no-rollback boundary", "fused retention where required"]
+remaining_gaps = ["The native direct-graph fixture does not exercise the PipeWire module's transport buffer ownership or feedback loop on sample rejection.", "No prepare/commit/abort processing protocol exists."]
 
 [[requirements]]
 id = "FGN-RT-001"

@@ -351,6 +351,15 @@ ndarray_filter_chain_buffer_removal = executable(
   'test-ndarray-filter-chain-buffer-removal.c',
   dependencies: [pipewire_dep],
 )
+ndarray_filter_chain_rate = executable(
+  'pw-test-ndarray-filter-chain-rate',
+  'test-ndarray-filter-chain-rate.c',
+  include_directories : [configinc],
+  dependencies : [spa_dep, dl_lib, mathlib, pipewire_dep, pthread_lib],
+  link_with : ndarray_filter_graph,
+)
+test('pw-test-ndarray-filter-chain-rate', ndarray_filter_chain_rate)
+
 ndarray_filter_chain_feedback = executable(
   'pw-test-ndarray-filter-chain-feedback',
   'test-ndarray-filter-chain-feedback.c',

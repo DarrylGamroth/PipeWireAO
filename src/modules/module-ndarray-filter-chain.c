@@ -65,6 +65,9 @@ PW_LOG_TOPIC_STATIC(mod_topic, "mod." NAME);
  * External graph ports become ordinary application/ndarray ports. Sparse
  * parameter ports are marked as control ports and use a bounded worker
  * handoff; their preparation never runs in the real-time process callback.
+ * `graph.rate=N/D` supplies a media rate in Hz for external data ports whose
+ * plugin format omits a rate. Sparse parameter ports and explicit plugin
+ * rates keep their declared formats. This property does not pace the graph.
  * A startup-only F32 artifact can be assigned with
  * `pipewireao.startup-parameter.<node>:<port>=/absolute/artifact.f32`.
  * The module resolves and validates every such assignment before activation,
@@ -86,7 +89,7 @@ static const struct spa_dict_item module_props[] = {
 	{ PW_KEY_MODULE_AUTHOR, "PipeWireAO contributors" },
 	{ PW_KEY_MODULE_DESCRIPTION, "Create a composite ndarray filter node" },
 	{ PW_KEY_MODULE_USAGE, "filter.graph=<graph> (node.name=<name>) "
-		"(pipewireao.run-control=<bool>) (pipewireao.fifo-inputs=<bool>)" },
+		"(graph.rate=<N/D>) (pipewireao.run-control=<bool>) (pipewireao.fifo-inputs=<bool>)" },
 	{ PW_KEY_MODULE_VERSION, PACKAGE_VERSION },
 };
 
@@ -97,6 +100,7 @@ struct port {
 	uint32_t index;
 	enum spa_direction direction;
 	uint32_t flags;
+	struct spa_fgn_format wire_format;
 	struct ndarray_parameter_handoff parameter_handoff;
 	_Atomic uint64_t dropped_parameters;
 };
@@ -320,6 +324,7 @@ struct impl {
 	enum pw_filter_state filter_state;
 
 	struct spa_fgn_graph *graph;
+	struct spa_fraction rate;
 	struct startup_parameter *startup_parameters;
 	uint32_t n_startup_parameters;
 	struct feedback_bridge *feedback_bridges;
@@ -830,6 +835,39 @@ static void reset_feedback_bridges(struct impl *impl)
 	}
 }
 
+static int parse_graph_rate(const char *value, struct spa_fraction *rate)
+{
+	char *end;
+	unsigned long num, denom;
+	uint32_t a, b;
+
+	if (value == NULL) {
+		*rate = SPA_FRACTION(0, 0);
+		return 0;
+	}
+	if (*value < '0' || *value > '9')
+		return -EINVAL;
+	errno = 0;
+	num = strtoul(value, &end, 10);
+	if (errno || num == 0 || num > UINT32_MAX || *end != '/')
+		return -EINVAL;
+	value = end + 1;
+	if (*value < '0' || *value > '9')
+		return -EINVAL;
+	denom = strtoul(value, &end, 10);
+	if (errno || denom == 0 || denom > UINT32_MAX || *end != '\0')
+		return -EINVAL;
+	a = num;
+	b = denom;
+	while (b != 0) {
+		uint32_t remainder = a % b;
+		a = b;
+		b = remainder;
+	}
+	*rate = SPA_FRACTION(num / a, denom / a);
+	return 0;
+}
+
 static struct spa_pod *build_format(struct spa_pod_builder *builder,
 		uint32_t id, const struct spa_fgn_format *format)
 {
@@ -853,24 +891,23 @@ static bool strings_equal(const char *a, const char *b)
 	return a == b || (a != NULL && b != NULL && spa_streq(a, b));
 }
 
-static int validate_port_format(struct port *port, const struct spa_pod *param)
+static int validate_port_format(const struct port *port, const struct spa_pod *param)
 {
-	const struct spa_fgn_format *expected;
+	const struct spa_fgn_format *expected = &port->wire_format;
+	const struct spa_fraction rate = SPA_FRACTION(expected->rate_num, expected->rate_denom);
 	struct spa_ndarray_info actual;
 	const char *schema;
 	uint32_t i;
 	int res;
 
-	if ((res = spa_fgn_graph_get_port_format(port->impl->graph,
-			port->direction, port->index, &expected)) < 0 ||
-	    (res = spa_format_ndarray_parse(param, &actual)) < 0 ||
+	if ((res = spa_format_ndarray_parse(param, &actual)) < 0 ||
 	    (res = spa_format_ndarray_parse_string(param,
 			SPA_FORMAT_NDARRAY_schema, &schema)) < 0)
 		return res;
 	if ((uint32_t)actual.element_type != expected->element_type ||
 	    (uint32_t)actual.layout != expected->layout ||
-	    actual.rate.num != expected->rate_num ||
-	    actual.rate.denom != expected->rate_denom ||
+	    (actual.rate.denom == 0) != (rate.denom == 0) ||
+	    spa_fraction_cmp(&actual.rate, &rate) != 0 ||
 	    actual.n_dimensions != expected->n_dimensions ||
 	    !strings_equal(schema, expected->schema))
 		return -EINVAL;
@@ -1203,19 +1240,18 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
 		fgn_process_trace_end(&impl->process_trace, record, res);
 #endif
-		if (res >= 0)
+		if (res >= 0 && !(res & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED))
 			feedback_res = commit_feedback_bridges(impl);
-		if (feedback_res < 0)
+		if (feedback_res < 0) {
+			/* The graph succeeded and its outputs were complete before the
+			 * feedback commit failed. Graph errors invalidate their own outputs. */
+			for (i = 0; i < impl->n_outputs; i++)
+				impl->process_outputs[i]->datas[0].chunk->size = 0;
 			res = feedback_res;
+		}
 		if (res < 0) {
 			atomic_store_explicit(&impl->process_failed, true,
 					memory_order_release);
-			for (i = 0; i < impl->n_outputs; i++) {
-				struct spa_buffer *buffer = impl->process_outputs[i];
-				if (buffer != NULL && buffer->n_datas > 0 &&
-				    buffer->datas != NULL && buffer->datas[0].chunk != NULL)
-					buffer->datas[0].chunk->size = 0;
-			}
 			impl->process_feedback_failed = feedback_res < 0;
 			if (atomic_exchange_explicit(&impl->process_error, res,
 					memory_order_acq_rel) == 0)
@@ -1243,9 +1279,9 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 				}
 			}
 		}
-		/* Queueing an output buffer publishes it. A failed graph call keeps
-		 * every dequeued output owned by this filter until error teardown. */
-		if (res >= 0)
+		/* Queueing an output buffer publishes it. Keep the outputs for the next
+		 * sample after rejection, or until teardown after a fatal error. */
+		if (res >= 0 && !(res & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED))
 			publish_completed_outputs(impl);
 	}
 	if (ready || !impl->fifo_inputs)
@@ -1555,24 +1591,22 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 	struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
 	const struct spa_fgn_port_info *info;
 	const struct spa_fgn_format *format;
+	struct spa_fgn_format wire_format;
 	const struct spa_pod *params[SPA_FGN_MAX_METAS + 3];
 	struct pw_properties *properties;
 	struct port *port;
-	const char *node_name;
-	char name[512];
+	const char *name;
 	size_t size;
 	int32_t stride;
 	uint32_t n_params = 0;
 	int res;
 
-	if ((res = spa_fgn_graph_get_port_info(impl->graph, direction, index,
-			&node_name, &info)) < 0 ||
+	if ((res = spa_fgn_graph_get_external_port_info(impl->graph, direction, index,
+			&name, &info)) < 0 ||
 	    (res = spa_fgn_graph_get_port_format(impl->graph, direction, index,
 			&format)) < 0 ||
 	    (res = fgn_format_size(format, &size, &stride)) < 0)
 		return res;
-	if (spa_scnprintf(name, sizeof(name), "%s:%s", node_name, info->name) < 0)
-		return -ENOSPC;
 	properties = pw_properties_new(
 			PW_KEY_PORT_NAME, name,
 			PW_KEY_MEDIA_TYPE, "Application",
@@ -1581,7 +1615,12 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 		return -errno;
 	if (info->flags & SPA_FGN_PORT_FLAG_PARAMETER)
 		pw_properties_set(properties, PW_KEY_PORT_CONTROL, "true");
-	params[n_params++] = build_format(&builder, SPA_PARAM_EnumFormat, format);
+	wire_format = *format;
+	if (!(info->flags & SPA_FGN_PORT_FLAG_PARAMETER) && wire_format.rate_num == 0) {
+		wire_format.rate_num = impl->rate.num;
+		wire_format.rate_denom = impl->rate.denom;
+	}
+	params[n_params++] = build_format(&builder, SPA_PARAM_EnumFormat, &wire_format);
 	params[n_params++] = spa_pod_builder_add_object(&builder,
 			SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 64),
@@ -1624,6 +1663,7 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 	port->index = index;
 	port->direction = direction;
 	port->flags = info->flags;
+	port->wire_format = wire_format;
 	ndarray_parameter_handoff_init(&port->parameter_handoff);
 	atomic_init(&port->dropped_parameters, 0);
 	if (direction == SPA_DIRECTION_INPUT)
@@ -1836,6 +1876,10 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	if ((graph_config = pw_properties_get(properties, "filter.graph")) == NULL) {
 		res = -EINVAL;
 		pw_log_error("missing filter.graph");
+		goto error;
+	}
+	if ((res = parse_graph_rate(pw_properties_get(properties, "graph.rate"), &impl->rate)) < 0) {
+		pw_log_error("invalid graph.rate, expected a positive fraction N/D");
 		goto error;
 	}
 	run_control = pw_properties_get(properties, PW_AO_RUN_CONTROL_KEY_ENABLED);

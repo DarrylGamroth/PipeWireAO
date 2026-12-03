@@ -235,11 +235,13 @@ static const struct spa_fgn_descriptor recovering_descriptor = {
 enum flow_kind {
 	FLOW_STATEFUL,
 	FLOW_FAIL_MARKER,
+	FLOW_REJECT_MARKER,
 };
 
 struct flow_instance {
 	enum flow_kind kind;
 	uint32_t calls;
+	_Atomic uint64_t rejection_revision;
 };
 
 static const uint32_t flow_shape[] = { 4 };
@@ -279,14 +281,13 @@ static int flow_instantiate(const struct spa_fgn_descriptor *descriptor,
 		return -EINVAL;
 	if ((instance = calloc(1, sizeof(*instance))) == NULL)
 		return -ENOMEM;
+	atomic_init(&instance->rejection_revision, 0);
 	if (strcmp(descriptor->name, "stateful-pass-f32") == 0)
 		instance->kind = FLOW_STATEFUL;
 	else if (strcmp(descriptor->name, "fail-marker-f32") == 0)
 		instance->kind = FLOW_FAIL_MARKER;
-	else {
-		free(instance);
-		return -EINVAL;
-	}
+	else
+		instance->kind = FLOW_REJECT_MARKER;
 	*result = instance;
 	return 0;
 }
@@ -310,6 +311,24 @@ static int flow_reset(void *data)
 	return 0;
 }
 
+static int flow_get_prop(void *data, uint32_t id, struct spa_fgn_value *value)
+{
+	const struct flow_instance *instance = data;
+
+	if (instance == NULL || value == NULL || id != 0)
+		return -EINVAL;
+	*value = (struct spa_fgn_value)SPA_FGN_VALUE_LONG_INIT(
+			atomic_load_explicit(&instance->rejection_revision, memory_order_acquire) / 2);
+	return 0;
+}
+
+static uint64_t flow_get_prop_revision(void *data)
+{
+	const struct flow_instance *instance = data;
+
+	return atomic_load_explicit(&instance->rejection_revision, memory_order_acquire);
+}
+
 static int flow_process(void *data, const struct spa_fgn_buffer *inputs,
 		uint32_t n_inputs, struct spa_fgn_buffer *outputs,
 		uint32_t n_outputs)
@@ -329,11 +348,20 @@ static int flow_process(void *data, const struct spa_fgn_buffer *inputs,
 		return -EINVAL;
 	input_header = spa_buffer_find_meta_data(inputs[0].buffer, SPA_META_Header,
 			sizeof(*input_header));
-	if (instance->kind == FLOW_FAIL_MARKER && input_header != NULL &&
-	    (input_header->flags & SPA_META_HEADER_FLAG_MARKER))
-		return -EIO;
 	input_data = &inputs[0].buffer->datas[0];
 	output_data = &outputs[0].buffer->datas[0];
+	if (input_header != NULL && (input_header->flags & SPA_META_HEADER_FLAG_MARKER)) {
+		if (instance->kind == FLOW_FAIL_MARKER)
+			return -EIO;
+		if (instance->kind == FLOW_REJECT_MARKER) {
+			atomic_fetch_add_explicit(&instance->rejection_revision, 2, memory_order_release);
+			if (input_header->flags & SPA_META_HEADER_FLAG_CORRUPTED)
+				output_data->chunk->size = flow_shape[0] * sizeof(float);
+			if (input_header->flags & SPA_META_HEADER_FLAG_DISCONT)
+				output_data->flags ^= SPA_DATA_FLAG_WRITABLE;
+			return SPA_FGN_SAMPLE_REJECTED;
+		}
+	}
 	input = SPA_PTROFF(input_data->data, input_data->chunk->offset, const float);
 	output = SPA_PTROFF(output_data->data, output_data->chunk->offset, float);
 	if (instance->kind == FLOW_STATEFUL)
@@ -349,8 +377,6 @@ static int flow_process(void *data, const struct spa_fgn_buffer *inputs,
 }
 
 #define FLOW_DESCRIPTOR(label_) \
-	{ \
-		.struct_size = sizeof(struct spa_fgn_descriptor), \
 		.version = SPA_FGN_PLUGIN_ABI_VERSION, \
 		.name = label_, \
 		.n_ports = SPA_N_ELEMENTS(flow_ports), \
@@ -359,12 +385,34 @@ static int flow_process(void *data, const struct spa_fgn_buffer *inputs,
 		.cleanup = free, \
 		.get_port_format = flow_get_port_format, \
 		.reset = flow_reset, \
-		.process = flow_process, \
-	}
+		.process = flow_process
 
 static const struct spa_fgn_descriptor flow_descriptors[] = {
-	FLOW_DESCRIPTOR("stateful-pass-f32"),
-	FLOW_DESCRIPTOR("fail-marker-f32"),
+	{
+		.struct_size = sizeof(struct spa_fgn_descriptor),
+		FLOW_DESCRIPTOR("stateful-pass-f32"),
+	}, {
+		.struct_size = sizeof(struct spa_fgn_descriptor),
+		FLOW_DESCRIPTOR("fail-marker-f32"),
+	}, {
+		.struct_size = sizeof(struct spa_fgn_descriptor),
+		FLOW_DESCRIPTOR("reject-marker-f32"),
+		.enum_prop_info = enum_prop_info,
+		.get_prop = flow_get_prop,
+		.get_prop_revision = flow_get_prop_revision,
+		.process_flags = SPA_FGN_PROCESS_FLAG_SAMPLE_REJECTION,
+	}, {
+		.struct_size = offsetof(struct spa_fgn_descriptor, process_flags),
+		FLOW_DESCRIPTOR("legacy-reject-marker-f32"),
+		.process_flags = SPA_FGN_PROCESS_FLAG_SAMPLE_REJECTION,
+	}, {
+		.struct_size = sizeof(struct spa_fgn_descriptor),
+		FLOW_DESCRIPTOR("unknown-process-flags"),
+		.process_flags = (1u << 31),
+	}, {
+		.struct_size = sizeof(struct spa_fgn_descriptor),
+		FLOW_DESCRIPTOR("unflagged-reject-marker-f32"),
+	},
 };
 
 /* Prepared requirements share static geometry, but belong to each instance. */
