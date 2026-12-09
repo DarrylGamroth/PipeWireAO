@@ -329,6 +329,13 @@ static uint64_t flow_get_prop_revision(void *data)
 	return atomic_load_explicit(&instance->rejection_revision, memory_order_acquire);
 }
 
+static void flow_sample_rejected(void *data)
+{
+	struct flow_instance *instance = data;
+
+	atomic_fetch_add_explicit(&instance->rejection_revision, 2, memory_order_release);
+}
+
 static int flow_process(void *data, const struct spa_fgn_buffer *inputs,
 		uint32_t n_inputs, struct spa_fgn_buffer *outputs,
 		uint32_t n_outputs)
@@ -391,6 +398,10 @@ static const struct spa_fgn_descriptor flow_descriptors[] = {
 	{
 		.struct_size = sizeof(struct spa_fgn_descriptor),
 		FLOW_DESCRIPTOR("stateful-pass-f32"),
+		.enum_prop_info = enum_prop_info,
+		.get_prop = flow_get_prop,
+		.get_prop_revision = flow_get_prop_revision,
+		.sample_rejected = flow_sample_rejected,
 	}, {
 		.struct_size = sizeof(struct spa_fgn_descriptor),
 		FLOW_DESCRIPTOR("fail-marker-f32"),

@@ -117,8 +117,19 @@ struct spa_fgn_link_info {
  * aggregates or otherwise conditionally publishes output. An optional
  * top-level `workers = { helpers = N }` object selects zero through 63
  * persistent polling helpers; omission selects the serial executor.
+ * An independent-inputs graph can process any subset of its data inputs.
+ * A link with retain=true supplies its last complete payload, initially zero,
+ * when its source is silent. The receiving node runs only when at least one
+ * of its retained links has a fresh payload. Retained links in one graph
+ * converge on one node. Shared outputs carry their own acquisition identity
+ * and sequence, with a reference timestamp from the triggering acquisition
+ * when available. Independent branch outputs may opt in to camera timestamp
+ * passthrough with `camera-reference-timestamp = true`.
+ * A controller node may select an upstream measurement with
+ * `measurement-source`. The required path must use current-cycle data.
  */
 int spa_fgn_graph_new(const char *config, struct spa_fgn_graph **graph);
+bool spa_fgn_graph_has_independent_inputs(const struct spa_fgn_graph *graph);
 void spa_fgn_graph_free(struct spa_fgn_graph *graph);
 
 uint32_t spa_fgn_graph_get_n_inputs(const struct spa_fgn_graph *graph);
@@ -178,6 +189,13 @@ int spa_fgn_graph_get_props(struct spa_fgn_graph *graph,
  */
 int spa_fgn_graph_set_props(struct spa_fgn_graph *graph,
 		const struct spa_pod *props);
+
+/**
+ * Publish a pending Props transaction and return whether one was applied.
+ * Call on the data loop or before activation while the graph is exclusively
+ * owned by its constructing thread.
+ */
+bool spa_fgn_graph_apply_pending_properties(struct spa_fgn_graph *graph);
 
 /**
  * Prepare and publish one sparse external ndarray parameter-port update.
