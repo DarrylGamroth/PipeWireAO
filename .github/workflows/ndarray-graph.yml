@@ -1,0 +1,39 @@
+name: NDArray graph
+
+on:
+  pull_request:
+    branches: ['release/4.0.12']
+  push:
+    branches: ['release/4.0.12']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ndarray-graph:
+    name: Native graph and filter-chain tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gettext meson ninja-build pkg-config
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup override set 1.100.0
+      - name: Configure the graph host
+        run: |
+          meson setup build -Dauto_features=disabled -Dflatpak=disabled \
+            -Dspa-plugins=enabled -Ddocs=disabled -Dexamples=disabled -Dtests=enabled
+      - name: Test native graph execution and private-core negotiation
+        run: |
+          meson test -C build --print-errorlogs \
+            spa-filter-graph-ndarray-c spa-filter-graph-ndarray-retained-c \
+            spa-filter-graph-ndarray-rust pw-test-ndarray-filter-chain-parameter \
+            pw-test-ndarray-filter-chain-rate pw-test-ndarray-filter-chain-feedback \
+            pw-test-ndarray-filter-chain-props pw-test-ndarray-filter-chain-buffer-removal \
+            pw-test-ndarray-filter-chain-teardown
