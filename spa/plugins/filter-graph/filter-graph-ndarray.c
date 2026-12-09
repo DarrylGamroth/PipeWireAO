@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <spa/buffer/meta.h>
 #include <spa/filter-graph/filter-graph-ndarray.h>
@@ -71,12 +72,16 @@ struct fgn_output_layout {
 struct fgn_port {
 	struct fgn_node *node;
 	struct spa_fgn_port_info effective_info;
+	struct spa_fgn_port_info external_info;
+	struct spa_meta_requirement *external_metas;
 	const struct spa_fgn_port_info *info;
 	const struct spa_fgn_format *format;
 	size_t payload_size;
 	uint32_t element_size;
 	struct fgn_port *source;
 	bool retained;
+	bool camera_reference;
+	struct spa_buffer input_view;
 	uint32_t n_consumers;
 	uint32_t external;
 	char *external_name;
@@ -91,6 +96,7 @@ struct fgn_node {
 	bool cycle_rejected;
 	bool reports_measurement;
 	bool has_retained_input;
+	bool publishes_composition;
 	char *name;
 	void *library;
 	bool retain_library;
@@ -136,6 +142,7 @@ struct spa_fgn_graph {
 	struct spa_fgn_worker_group *workers;
 	bool active;
 	bool independent_inputs;
+	struct spa_meta_acquisition_identity composition_identity;
 	bool process_thread_prepared;
 	struct fgn_transaction *property_transactions;
 	uint32_t n_property_transactions;
@@ -788,6 +795,7 @@ static void node_free(struct fgn_node *node)
 	if (node->ports != NULL)
 		for (i = 0; i < node->descriptor->n_ports; i++) {
 			free(node->ports[i].external_name);
+			free(node->ports[i].external_metas);
 			if (node->ports[i].retained || (node->ports[i].info != NULL &&
 			    node->ports[i].info->direction == SPA_DIRECTION_OUTPUT))
 				storage_clear(&node->ports[i].storage);
@@ -1204,8 +1212,11 @@ static int load_link(struct spa_fgn_graph *graph, struct spa_json *json)
 			return -EINVAL;
 		in_port->retained = true;
 		in_port->node->has_retained_input = true;
+		/* The aggregate publication owns its metadata. A retained correction
+		 * supplies numeric values without borrowing a past exposure identity. */
+		const struct spa_fgn_port_info numeric_input = { 0 };
 		if ((res = storage_init(&in_port->storage,
-				in_port->format, in_port->payload_size, in_port->info)) < 0)
+				in_port->format, in_port->payload_size, &numeric_input)) < 0)
 			return res;
 	}
 	if ((len = next_array_size(graph->n_links, FGN_MAX_LINKS,
@@ -1293,14 +1304,24 @@ static int load_external_ports(struct spa_fgn_graph *graph, struct spa_json *jso
 	while ((len = spa_json_next(json, &token)) > 0) {
 		char reference[FGN_ENDPOINT_SIZE] = "", name[FGN_ENDPOINT_SIZE] = "";
 		struct fgn_port *port = NULL;
+		bool camera_reference = false, have_camera_reference = false;
 
 		if (spa_json_is_object(token, len)) {
 			struct spa_json object;
 			spa_json_enter(json, &object);
 			while ((len = spa_json_next(&object, &token)) > 0) {
-				char key[16], *field;
+				char key[32], *field;
 				if ((res = export_string(token, len, key, sizeof(key))) < 0)
 					return res;
+				if (spa_streq(key, "camera-reference-timestamp")) {
+					if (have_camera_reference || !graph->independent_inputs ||
+					    direction != SPA_DIRECTION_OUTPUT ||
+					    (len = spa_json_next(&object, &token)) <= 0 ||
+					    spa_json_parse_bool(token, len, &camera_reference) <= 0)
+						return -EINVAL;
+					have_camera_reference = true;
+					continue;
+				}
 				if (spa_streq(key, "name"))
 					field = name;
 				else if (spa_streq(key, "endpoint"))
@@ -1330,6 +1351,7 @@ static int load_external_ports(struct spa_fgn_graph *graph, struct spa_json *jso
 		}
 		if ((res = add_external_port(graph, direction, port, name[0] ? name : NULL)) < 0)
 			return res;
+		port->camera_reference = camera_reference;
 	}
 	return len < 0 ? -EINVAL : 0;
 }
@@ -1565,6 +1587,103 @@ static int resolve_measurement_sources(const struct spa_fgn_graph *graph)
 	return 0;
 }
 
+static bool declares_reference_timestamp(const struct spa_fgn_port_info *info)
+{
+	for (uint32_t i = 0; i < info->n_metas; i++)
+		if (info->metas[i].type == SPA_META_ReferenceTimestamp)
+			return true;
+	return false;
+}
+
+static int expose_reference_timestamp(struct fgn_port *port)
+{
+	const struct spa_fgn_port_info *info = port->info;
+	uint32_t bytes = sizeof(struct spa_meta_header) +
+		sizeof(struct spa_meta_reference_timestamp);
+
+	if (info->flags & SPA_FGN_PORT_FLAG_PARAMETER || declares_reference_timestamp(info))
+		return 0;
+	if (info->n_metas + 1 >= SPA_FGN_MAX_METAS)
+		return -ENOSPC;
+	for (uint32_t i = 0; i < info->n_metas; i++)
+		bytes += SPA_ROUND_UP_N(info->metas[i].size, 8);
+	if (bytes > SPA_FGN_MAX_META_BYTES)
+		return -ENOSPC;
+	port->external_metas = calloc(info->n_metas + 1, sizeof(*port->external_metas));
+	if (port->external_metas == NULL)
+		return -ENOMEM;
+	for (uint32_t i = 0; i < info->n_metas; i++)
+		port->external_metas[i] = info->metas[i];
+	port->external_metas[info->n_metas] = (struct spa_meta_requirement) {
+		.type = SPA_META_ReferenceTimestamp,
+		.size = sizeof(struct spa_meta_reference_timestamp),
+	};
+	port->external_info = *info;
+	port->external_info.metas = port->external_metas;
+	port->external_info.n_metas++;
+	return 0;
+}
+
+static int prepare_composition_publications(struct spa_fgn_graph *graph)
+{
+	static const struct spa_meta_requirement facts[] = {
+		{ SPA_META_AcquisitionIdentity, sizeof(struct spa_meta_acquisition_identity), 0, 0 },
+		{ SPA_META_ReferenceTimestamp, sizeof(struct spa_meta_reference_timestamp), 0, 0 },
+	};
+	bool has_composition = false;
+	int res;
+
+	if (!graph->independent_inputs)
+		return 0;
+	for (uint32_t i = 0; i < graph->n_inputs; i++)
+		if ((res = expose_reference_timestamp(graph->inputs[i])) < 0)
+			return res;
+	for (uint32_t i = 0; i < graph->n_nodes; i++) {
+		struct fgn_node *node = graph->order[i];
+
+		if (node->has_retained_input) {
+			if (has_composition)
+				return -ENOTSUP;
+			has_composition = true;
+		}
+		node->publishes_composition = node->has_retained_input;
+		for (uint32_t k = 0; k < node->n_inputs; k++) {
+			const struct fgn_port *input = node->inputs[k];
+			if (input->source != NULL &&
+			    !(input->info->flags & SPA_FGN_PORT_FLAG_OPTIONAL) &&
+			    input->source->node->publishes_composition)
+				node->publishes_composition = true;
+		}
+		for (uint32_t k = 0; k < node->n_outputs; k++) {
+			struct fgn_port *port = node->outputs[k];
+
+			if (port->external == SPA_ID_INVALID)
+				continue;
+			if (!node->publishes_composition) {
+				if (port->camera_reference &&
+				    (res = expose_reference_timestamp(port)) < 0)
+					return res;
+				continue;
+			}
+			for (uint32_t m = 0; m < port->info->n_metas; m++)
+				if (port->info->metas[m].flags & SPA_META_REQUIREMENT_REQUIRED)
+					return -ENOTSUP;
+			port->external_info = *port->info;
+			port->external_info.metas = facts;
+			port->external_info.n_metas = SPA_N_ELEMENTS(facts);
+			port->external_info.propagation = SPA_META_PROPAGATION_PRODUCE;
+		}
+	}
+	if (!has_composition)
+		return 0;
+	if (getentropy(graph->composition_identity.domain,
+			sizeof(graph->composition_identity.domain)) < 0)
+		return -errno;
+	graph->composition_identity.flags = SPA_META_RECORD_VALID;
+	graph->composition_identity.generation = 1;
+	return 0;
+}
+
 static int parse_workers(struct spa_json *parent, const char *token, int len,
 		uint32_t *n_helpers)
 {
@@ -1686,6 +1805,7 @@ int spa_fgn_graph_new(const char *config, struct spa_fgn_graph **result)
 	mark_conditional_nodes(graph);
 	if ((res = validate_graph(graph)) < 0 ||
 	    (res = resolve_measurement_sources(graph)) < 0 ||
+	    (res = prepare_composition_publications(graph)) < 0 ||
 	    (res = queue_initial_property_transaction(graph)) < 0)
 		goto error;
 	*result = graph;
@@ -1788,7 +1908,7 @@ int spa_fgn_graph_get_external_port_info(const struct spa_fgn_graph *graph,
 	if ((res = external_port_at(graph, direction, port, &p)) < 0)
 		return res;
 	*name = p->external_name;
-	*info = p->info;
+	*info = p->external_info.metas != NULL ? &p->external_info : p->info;
 	return 0;
 }
 
@@ -2640,6 +2760,8 @@ int spa_fgn_graph_reset(struct spa_fgn_graph *graph)
 
 	if (graph == NULL)
 		return -EINVAL;
+	if (graph->composition_identity.generation == UINT64_MAX)
+		return -EOVERFLOW;
 	for (i = 0; i < graph->n_nodes; i++) {
 		struct fgn_node *node = graph->order[i];
 		int res;
@@ -2654,6 +2776,10 @@ int spa_fgn_graph_reset(struct spa_fgn_graph *graph)
 			for (uint32_t k = 0; k < input->storage.buffer.n_metas; k++)
 				spa_meta_record_init(&input->storage.metas[k]);
 		}
+	}
+	if (graph->composition_identity.flags != 0) {
+		graph->composition_identity.generation++;
+		graph->composition_identity.sequence = 0;
 	}
 	return 0;
 }
@@ -3044,16 +3170,98 @@ static void commit_retained_links(struct spa_fgn_graph *graph)
 			continue;
 		memcpy(input->storage.memory, SPA_PTROFF(data->data, data->chunk->offset, void),
 				input->payload_size);
-		for (uint32_t j = 0; j < input->storage.buffer.n_metas; j++) {
-			struct spa_meta *dest = &input->storage.metas[j];
-			const struct spa_meta *fact = spa_meta_records_find(
-					source->metas, source->n_metas, dest->type);
+	}
+}
 
-			spa_meta_record_init(dest);
-			if (fact != NULL && fact->size == dest->size)
-				memcpy(dest->data, fact->data, dest->size);
+static const struct spa_meta_reference_timestamp *find_camera_reference(
+		struct spa_buffer *const inputs[], uint32_t n_inputs, struct spa_buffer *output)
+{
+	const struct spa_meta_acquisition_identity *identity =
+		spa_buffer_find_meta_data(output, SPA_META_AcquisitionIdentity, sizeof(*identity));
+
+	if (identity == NULL || identity->flags != SPA_META_RECORD_VALID)
+		return NULL;
+	for (uint32_t i = 0; i < n_inputs; i++) {
+		const struct spa_meta_acquisition_identity *original;
+
+		if (inputs[i] == NULL)
+			continue;
+		original = spa_buffer_find_meta_data(inputs[i], SPA_META_AcquisitionIdentity,
+				sizeof(*original));
+		if (spa_acquisition_identity_equal(identity, original)) {
+			const struct spa_meta_reference_timestamp *source =
+				spa_buffer_find_meta_data(inputs[i], SPA_META_ReferenceTimestamp,
+						sizeof(*source));
+			if (source != NULL && source->clock != 0)
+				return source;
 		}
 	}
+	return NULL;
+}
+
+static void separate_camera_reference(struct fgn_port *port, struct spa_buffer *buffer)
+{
+	if (port->external_metas == NULL ||
+	    spa_buffer_find_meta(buffer, SPA_META_ReferenceTimestamp) == NULL)
+		return;
+	port->input_view = *buffer;
+	port->input_view.n_metas = 0;
+	port->input_view.metas = port->storage.metas;
+	for (uint32_t i = 0; i < buffer->n_metas; i++)
+		if (buffer->metas[i].type != SPA_META_ReferenceTimestamp)
+			port->input_view.metas[port->input_view.n_metas++] = buffer->metas[i];
+	port->cycle_buffer = &port->input_view;
+}
+
+static int stamp_independent_outputs(struct spa_fgn_graph *graph,
+		struct spa_buffer *const inputs[], uint32_t n_inputs,
+		const struct spa_meta_reference_timestamp *reference)
+{
+	struct spa_meta_acquisition_identity *identity = &graph->composition_identity;
+	bool published = false;
+
+	for (uint32_t i = 0; i < graph->n_outputs; i++) {
+		struct fgn_port *port = graph->outputs[i];
+		struct spa_buffer *buffer = port->cycle_buffer;
+
+		if (port->cycle_chunk->size == 0)
+			continue;
+		if (!port->node->publishes_composition) {
+			struct spa_meta_reference_timestamp *time = spa_buffer_find_meta_data(
+					buffer, SPA_META_ReferenceTimestamp, sizeof(*time));
+
+			if (port->camera_reference && time != NULL && time->clock == 0) {
+				const struct spa_meta_reference_timestamp *source =
+					find_camera_reference(inputs, n_inputs, buffer);
+				if (source != NULL)
+					*time = *source;
+			}
+			continue;
+		}
+		if (!published) {
+			if (identity->sequence == UINT64_MAX)
+				return -EOVERFLOW;
+			identity->sequence++;
+			published = true;
+		}
+		for (uint32_t m = 0; m < buffer->n_metas; m++) {
+			struct spa_meta *meta = &buffer->metas[m];
+
+			if (meta->type == SPA_META_Header) {
+				*(struct spa_meta_header *)meta->data = (struct spa_meta_header) {
+					.flags = SPA_META_HEADER_FLAG_MARKER,
+					.pts = SPA_TIME_INVALID, .seq = identity->sequence,
+				};
+			} else if (meta->type == SPA_META_AcquisitionIdentity) {
+				*(struct spa_meta_acquisition_identity *)meta->data = *identity;
+			} else if (meta->type == SPA_META_ReferenceTimestamp) {
+				*(struct spa_meta_reference_timestamp *)meta->data = *reference;
+			} else if (!spa_meta_type_is_transport_owned(meta->type)) {
+				spa_meta_record_init(meta);
+			}
+		}
+	}
+	return 0;
 }
 
 int spa_fgn_graph_process(struct spa_fgn_graph *graph,
@@ -3062,6 +3270,7 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 {
 	uint32_t i, j;
 	int res, status = SPA_FGN_PROCESS_RESULT_NONE;
+	struct spa_meta_reference_timestamp reference = { 0 };
 
 	if (graph == NULL || !graph->active || n_inputs != graph->n_inputs ||
 	    n_outputs != graph->n_outputs ||
@@ -3103,6 +3312,8 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 				port->payload_size)) < 0)
 			return res;
 		port->cycle_buffer = inputs[i];
+		if (graph->independent_inputs)
+			separate_camera_reference(port, inputs[i]);
 	}
 	for (i = 0; i < n_outputs; i++) {
 		if ((res = validate_buffer(outputs[i], graph->outputs[i], true)) < 0)
@@ -3134,6 +3345,7 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 			? node->descriptor->get_prop_revision(node->instance) : 0;
 		bool ready = true;
 		bool fresh_retained_input = false;
+		const struct spa_meta_reference_timestamp *join_reference = NULL;
 
 		if ((status & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED) && has_rejected_input(node)) {
 			status |= notify_sample_rejection(node);
@@ -3147,10 +3359,15 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 			    buffer->datas[0].chunk->size == 0)
 				buffer = NULL;
 			if (port->retained) {
-				if (buffer != NULL)
+				if (buffer != NULL) {
+					join_reference = find_camera_reference(inputs, n_inputs, buffer);
 					fresh_retained_input = true;
-				else
+					port->input_view = port->storage.buffer;
+					port->input_view.datas = buffer->datas;
+					buffer = &port->input_view;
+				} else {
 					buffer = &port->storage.buffer;
+				}
 			}
 			if (buffer == NULL && !(port->info->flags & SPA_FGN_PORT_FLAG_OPTIONAL))
 				ready = false;
@@ -3206,6 +3423,8 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 							SPA_FGN_PORT_FLAG_CONDITIONAL)) < 0)
 					goto clear_outputs;
 			}
+			if (node->has_retained_input && join_reference != NULL)
+				reference = *join_reference;
 			if (node->reports_measurement &&
 			    (!node->descriptor->get_measurement(node->instance, node->process_outputs,
 					node->n_outputs, &node->measurement) ||
@@ -3227,7 +3446,10 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 			goto clear_outputs;
 		}
 	}
-	if (graph->independent_inputs)
+	if (graph->independent_inputs &&
+	    (res = stamp_independent_outputs(graph, inputs, n_inputs, &reference)) < 0)
+		goto clear_outputs;
+	if (graph->composition_identity.flags != 0)
 		commit_retained_links(graph);
 	return status;
 
