@@ -27,6 +27,7 @@ extern "C" {
 
 /** Version of the C ABI exported by ndarray plugin libraries. */
 #define SPA_FGN_PLUGIN_ABI_VERSION 8u
+#define SPA_FGN_MEASUREMENT_SOURCE_SUPPORTED 1
 #define SPA_FGN_MAX_METAS 64u
 #define SPA_FGN_MAX_META_BYTES 4096u
 #define SPA_FGN_MAX_PARAMETER_TRANSACTION_ASSIGNMENTS 4096u
@@ -380,7 +381,9 @@ struct spa_fgn_descriptor {
 	 * With SPA_FGN_PROCESS_FLAG_SAMPLE_REJECTION set, the callback may return
 	 * SPA_FGN_SAMPLE_REJECTED to discard the entire graph sample. It must
 	 * preserve all output offsets and leave all completed sizes zero. The
-	 * graph skips all remaining nodes and clears every external output size.
+	 * graph skips all remaining nodes and clears every external output size
+	 * for a synchronized graph. An independent graph skips affected consumers
+	 * and can still publish completed outputs from other arrivals.
 	 * Parameter-port entries are present in the input
 	 * array with a NULL buffer; process() uses the plugin-owned active state
 	 * previously published by commit_parameter().
@@ -431,6 +434,34 @@ struct spa_fgn_descriptor {
 
 	/** Optional ABI-v8 tail mask of enum spa_fgn_process_flag. Defaults to zero. */
 	uint32_t process_flags;
+
+	/**
+	 * Notify a downstream consumer whose input was rejected before process().
+	 *
+	 * Runs on the data loop under the process() restrictions. It may
+	 * invalidate sample-dependent observations without resetting the instance.
+	 * Descriptors ending before this field receive no notification.
+	 */
+	void (*sample_rejected)(void *instance);
+
+	/**
+	 * Report the identity of a usable measurement in the completed outputs.
+	 * Return false when this cycle did not produce usable data. The output
+	 * buffers are borrowed read-only under the process() restrictions.
+	 */
+	bool (*get_measurement)(void *instance, const struct spa_fgn_buffer *outputs,
+			uint32_t n_outputs, struct spa_meta_acquisition_identity *identity);
+
+	/**
+	 * Pass the selected upstream measurement to this cycle's consumer. NULL
+	 * means no usable upstream measurement. The identity is borrowed for
+	 * this call only. The callback runs under the process() restrictions.
+	 */
+	void (*set_measurement)(void *instance,
+			const struct spa_meta_acquisition_identity *identity);
+
+	/** Adopt the committed Props before any node observes this graph cycle. */
+	void (*adopt_props)(void *instance);
 };
 
 /** Size of the original ABI-v7 descriptor prefix. */
@@ -462,6 +493,30 @@ static inline bool spa_fgn_descriptor_has_process_flags(
 	return descriptor != NULL && descriptor->struct_size >=
 		offsetof(struct spa_fgn_descriptor, process_flags) +
 		sizeof(descriptor->process_flags);
+}
+
+static inline bool spa_fgn_descriptor_has_sample_rejected(
+		const struct spa_fgn_descriptor *descriptor)
+{
+	return descriptor != NULL && descriptor->struct_size >=
+		offsetof(struct spa_fgn_descriptor, sample_rejected) +
+		sizeof(descriptor->sample_rejected);
+}
+
+static inline bool spa_fgn_descriptor_has_measurement(
+		const struct spa_fgn_descriptor *descriptor)
+{
+	return descriptor != NULL && descriptor->struct_size >=
+		offsetof(struct spa_fgn_descriptor, set_measurement) +
+		sizeof(descriptor->set_measurement);
+}
+
+static inline bool spa_fgn_descriptor_has_adopt_props(
+		const struct spa_fgn_descriptor *descriptor)
+{
+	return descriptor != NULL && descriptor->struct_size >=
+		offsetof(struct spa_fgn_descriptor, adopt_props) +
+		sizeof(descriptor->adopt_props);
 }
 
 /** Interface returned by one shared library. */

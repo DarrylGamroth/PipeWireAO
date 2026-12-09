@@ -76,6 +76,7 @@ struct fgn_port {
 	size_t payload_size;
 	uint32_t element_size;
 	struct fgn_port *source;
+	bool retained;
 	uint32_t n_consumers;
 	uint32_t external;
 	char *external_name;
@@ -87,6 +88,9 @@ struct fgn_port {
 
 struct fgn_node {
 	bool conditionally_scheduled;
+	bool cycle_rejected;
+	bool reports_measurement;
+	bool has_retained_input;
 	char *name;
 	void *library;
 	bool retain_library;
@@ -107,7 +111,11 @@ struct fgn_node {
 	void *initial_prepared;
 	bool process_thread_prepared;
 	uint32_t indegree;
+	uint32_t order_index;
 	char *plugin_path;
+	char *measurement_source_name;
+	struct fgn_node *measurement_source;
+	struct spa_meta_acquisition_identity measurement;
 };
 
 struct fgn_link {
@@ -127,6 +135,7 @@ struct spa_fgn_graph {
 	uint32_t n_outputs;
 	struct spa_fgn_worker_group *workers;
 	bool active;
+	bool independent_inputs;
 	bool process_thread_prepared;
 	struct fgn_transaction *property_transactions;
 	uint32_t n_property_transactions;
@@ -779,8 +788,8 @@ static void node_free(struct fgn_node *node)
 	if (node->ports != NULL)
 		for (i = 0; i < node->descriptor->n_ports; i++) {
 			free(node->ports[i].external_name);
-			if (node->ports[i].info != NULL &&
-			    node->ports[i].info->direction == SPA_DIRECTION_OUTPUT)
+			if (node->ports[i].retained || (node->ports[i].info != NULL &&
+			    node->ports[i].info->direction == SPA_DIRECTION_OUTPUT))
 				storage_clear(&node->ports[i].storage);
 		}
 	if (node->library != NULL && !node->retain_library)
@@ -793,6 +802,7 @@ static void node_free(struct fgn_node *node)
 	free(node->inputs);
 	free(node->ports);
 	free(node->plugin_path);
+	free(node->measurement_source_name);
 	free(node->name);
 	free(node);
 }
@@ -840,7 +850,7 @@ static int load_node(struct spa_fgn_graph *graph, struct spa_json *json)
 	bool have_props = false;
 	char key[256], name[256] = "", plugin_path[1024] = "", label[256] = "";
 	const char *token;
-	char *config = NULL;
+	char *config = NULL, *measurement_source = NULL;
 	struct fgn_node *node = NULL;
 	spa_fgn_plugin_entry_func_t entry;
 	void *symbol;
@@ -877,6 +887,18 @@ static int load_node(struct spa_fgn_graph *graph, struct spa_json *json)
 				res = -EINVAL;
 				goto error;
 			}
+		} else if (spa_streq(key, "measurement-source")) {
+			char source[256];
+			if (measurement_source != NULL ||
+			    spa_json_parse_stringn(token, len, source, sizeof(source)) <= 0 ||
+			    source[0] == '\0') {
+				res = -EINVAL;
+				goto error;
+			}
+			if ((measurement_source = strdup(source)) == NULL) {
+				res = -ENOMEM;
+				goto error;
+			}
 		} else if (spa_streq(key, "props")) {
 			if (!spa_json_is_object(token, len)) {
 				res = -EINVAL;
@@ -904,6 +926,8 @@ static int load_node(struct spa_fgn_graph *graph, struct spa_json *json)
 		res = -ENOENT;
 		goto error;
 	}
+	node->measurement_source_name = measurement_source;
+	measurement_source = NULL;
 	dlerror();
 	symbol = dlsym(node->library, SPA_FGN_PLUGIN_ENTRY_NAME);
 	memcpy(&entry, &symbol, sizeof(entry));
@@ -1126,6 +1150,7 @@ static int load_node(struct spa_fgn_graph *graph, struct spa_json *json)
 	return 0;
 error:
 	free(config);
+	free(measurement_source);
 	node_free(node);
 	return res;
 }
@@ -1137,7 +1162,8 @@ static int load_link(struct spa_fgn_graph *graph, struct spa_json *json)
 	struct fgn_port *out_port, *in_port;
 	struct fgn_link *links;
 	size_t links_size;
-	int len;
+	bool retained = false, have_retained = false;
+	int len, res;
 
 	while ((len = spa_json_object_next(json, key, sizeof(key), &token)) > 0) {
 		char *target;
@@ -1145,6 +1171,12 @@ static int load_link(struct spa_fgn_graph *graph, struct spa_json *json)
 			target = output;
 		else if (spa_streq(key, "input"))
 			target = input;
+		else if (spa_streq(key, "retain")) {
+			if (have_retained || spa_json_parse_bool(token, len, &retained) <= 0)
+				return -EINVAL;
+			have_retained = true;
+			continue;
+		}
 		else
 			return -EINVAL;
 		if (spa_json_parse_stringn(token, len, target, 512) <= 0)
@@ -1164,7 +1196,17 @@ static int load_link(struct spa_fgn_graph *graph, struct spa_json *json)
 		bool found = false;
 		for (uint32_t j = 0; j < out_port->info->n_metas; j++)
 			if (out_port->info->metas[j].type == r->type && out_port->info->metas[j].size == r->size) found = true;
-		if ((r->flags & SPA_META_REQUIREMENT_REQUIRED) && !found) return -ENOTSUP;
+		if ((r->flags & SPA_META_REQUIREMENT_REQUIRED) && (!found || retained))
+			return -ENOTSUP;
+	}
+	if (retained) {
+		if (!graph->independent_inputs)
+			return -EINVAL;
+		in_port->retained = true;
+		in_port->node->has_retained_input = true;
+		if ((res = storage_init(&in_port->storage,
+				in_port->format, in_port->payload_size, in_port->info)) < 0)
+			return res;
 	}
 	if ((len = next_array_size(graph->n_links, FGN_MAX_LINKS,
 			 sizeof(*links), &links_size)) < 0)
@@ -1410,7 +1452,7 @@ static int validate_graph(const struct spa_fgn_graph *graph)
 
 	if (graph->n_inputs == 0 && graph->n_outputs == 0)
 		return -EINVAL;
-	for (i = 0; i < graph->n_inputs; i++) {
+	for (i = 0; !graph->independent_inputs && i < graph->n_inputs; i++) {
 		const struct fgn_port *port = graph->inputs[i];
 
 		if (port->info->flags & SPA_FGN_PORT_FLAG_PARAMETER ||
@@ -1483,6 +1525,46 @@ static int queue_initial_property_transaction(struct spa_fgn_graph *graph)
 	return 0;
 }
 
+static int resolve_measurement_sources(const struct spa_fgn_graph *graph)
+{
+	for (uint32_t i = 0; i < graph->n_nodes; i++)
+		graph->order[i]->order_index = i;
+	for (uint32_t i = 0; i < graph->n_nodes; i++) {
+		struct fgn_node *consumer = graph->order[i];
+		struct fgn_node *source;
+		bool reachable[FGN_MAX_NODES] = { false };
+
+		if (consumer->measurement_source_name == NULL)
+			continue;
+		source = find_node(graph, consumer->measurement_source_name);
+		if (source == NULL || source->order_index >= i)
+			return -EINVAL;
+		if (!spa_fgn_descriptor_has_measurement(source->descriptor) ||
+		    !spa_fgn_descriptor_has_measurement(consumer->descriptor) ||
+		    source->descriptor->get_measurement == NULL ||
+		    consumer->descriptor->set_measurement == NULL)
+			return -ENOTSUP;
+		reachable[source->order_index] = true;
+		for (uint32_t j = source->order_index + 1; j <= i; j++) {
+			struct fgn_node *node = graph->order[j];
+			for (uint32_t k = 0; k < node->n_inputs; k++) {
+				const struct fgn_port *input = node->inputs[k];
+				if (input->source != NULL && !input->retained &&
+				    !(input->info->flags & SPA_FGN_PORT_FLAG_OPTIONAL) &&
+				    reachable[input->source->node->order_index]) {
+					reachable[j] = true;
+					break;
+				}
+			}
+		}
+		if (!reachable[i])
+			return -EINVAL;
+		source->reports_measurement = true;
+		consumer->measurement_source = source;
+	}
+	return 0;
+}
+
 static int parse_workers(struct spa_json *parent, const char *token, int len,
 		uint32_t *n_helpers)
 {
@@ -1514,6 +1596,7 @@ int spa_fgn_graph_new(const char *config, struct spa_fgn_graph **result)
 	struct spa_json inputs = { 0 }, outputs = { 0 };
 	bool have_nodes = false, have_links = false;
 	bool have_inputs = false, have_outputs = false, have_workers = false;
+	bool have_independent_inputs = false;
 	uint32_t n_helpers = 0;
 	char key[256];
 	const char *token;
@@ -1541,6 +1624,14 @@ int spa_fgn_graph_new(const char *config, struct spa_fgn_graph **result)
 			if ((res = parse_workers(&top, token, len, &n_helpers)) < 0)
 				goto error;
 			have_workers = true;
+			continue;
+		} else if (spa_streq(key, "independent-inputs")) {
+			if (have_independent_inputs ||
+			    spa_json_parse_bool(token, len, &graph->independent_inputs) <= 0) {
+				res = -EINVAL;
+				goto error;
+			}
+			have_independent_inputs = true;
 			continue;
 		} else if (spa_streq(key, "nodes")) {
 			target = &nodes; present = &have_nodes; expected = '[';
@@ -1594,6 +1685,7 @@ int spa_fgn_graph_new(const char *config, struct spa_fgn_graph **result)
 		goto error;
 	mark_conditional_nodes(graph);
 	if ((res = validate_graph(graph)) < 0 ||
+	    (res = resolve_measurement_sources(graph)) < 0 ||
 	    (res = queue_initial_property_transaction(graph)) < 0)
 		goto error;
 	*result = graph;
@@ -1601,6 +1693,11 @@ int spa_fgn_graph_new(const char *config, struct spa_fgn_graph **result)
 error:
 	spa_fgn_graph_free(graph);
 	return res;
+}
+
+bool spa_fgn_graph_has_independent_inputs(const struct spa_fgn_graph *graph)
+{
+	return graph != NULL && graph->independent_inputs;
 }
 
 void spa_fgn_graph_free(struct spa_fgn_graph *graph)
@@ -2549,6 +2646,14 @@ int spa_fgn_graph_reset(struct spa_fgn_graph *graph)
 		if (node->descriptor->reset != NULL &&
 		    (res = node->descriptor->reset(node->instance)) < 0)
 			return res;
+		for (uint32_t j = 0; j < node->n_inputs; j++) {
+			struct fgn_port *input = node->inputs[j];
+			if (!input->retained)
+				continue;
+			memset(input->storage.memory, 0, input->payload_size);
+			for (uint32_t k = 0; k < input->storage.buffer.n_metas; k++)
+				spa_meta_record_init(&input->storage.metas[k]);
+		}
 	}
 	return 0;
 }
@@ -2783,7 +2888,7 @@ static int validate_output_ownership(struct spa_fgn_graph *graph,
 	return 0;
 }
 
-static bool publish_graph_property_transaction(struct spa_fgn_graph *graph)
+bool spa_fgn_graph_apply_pending_properties(struct spa_fgn_graph *graph)
 {
 	uint32_t expected = FGN_TRANSACTION_PENDING;
 	uint32_t i;
@@ -2800,6 +2905,12 @@ static bool publish_graph_property_transaction(struct spa_fgn_graph *graph)
 				transaction->node->instance,
 				transaction->prepared);
 		transaction->prepared = NULL;
+	}
+	for (i = 0; i < graph->n_property_transactions; i++) {
+		struct fgn_node *node = graph->property_transactions[i].node;
+		if (spa_fgn_descriptor_has_adopt_props(node->descriptor) &&
+		    node->descriptor->adopt_props != NULL)
+			node->descriptor->adopt_props(node->instance);
 	}
 	atomic_store_explicit(&graph->property_transaction_state,
 			FGN_TRANSACTION_RETIRED, memory_order_release);
@@ -2888,6 +2999,63 @@ static int validate_rejected_outputs(const struct fgn_node *node)
 	return 0;
 }
 
+static bool has_rejected_input(const struct fgn_node *node)
+{
+	for (uint32_t i = 0; i < node->n_inputs; i++) {
+		const struct fgn_port *input = node->inputs[i];
+		if (input->source != NULL && !input->retained &&
+		    !(input->info->flags & SPA_FGN_PORT_FLAG_OPTIONAL) &&
+		    input->source->node->cycle_rejected)
+			return true;
+	}
+	return false;
+}
+
+static int notify_sample_rejection(struct fgn_node *node)
+{
+	uint64_t before, after;
+
+	node->cycle_rejected = true;
+	if (!spa_fgn_descriptor_has_sample_rejected(node->descriptor) ||
+	    node->descriptor->sample_rejected == NULL)
+		return 0;
+	before = node->descriptor->get_prop_revision != NULL
+		? node->descriptor->get_prop_revision(node->instance) : 0;
+	node->descriptor->sample_rejected(node->instance);
+	if (node->descriptor->get_prop_revision == NULL)
+		return 0;
+	after = node->descriptor->get_prop_revision(node->instance);
+	return before != after || (after & 1u) != 0
+		? SPA_FGN_PROCESS_RESULT_PROPS_CHANGED : 0;
+}
+
+static void commit_retained_links(struct spa_fgn_graph *graph)
+{
+	for (uint32_t i = 0; i < graph->n_links; i++) {
+		struct fgn_port *input = graph->links[i].input;
+		const struct spa_buffer *source;
+		const struct spa_data *data;
+
+		if (!input->retained)
+			continue;
+		source = graph->links[i].output->cycle_buffer;
+		data = &source->datas[0];
+		if (data->chunk->size == 0)
+			continue;
+		memcpy(input->storage.memory, SPA_PTROFF(data->data, data->chunk->offset, void),
+				input->payload_size);
+		for (uint32_t j = 0; j < input->storage.buffer.n_metas; j++) {
+			struct spa_meta *dest = &input->storage.metas[j];
+			const struct spa_meta *fact = spa_meta_records_find(
+					source->metas, source->n_metas, dest->type);
+
+			spa_meta_record_init(dest);
+			if (fact != NULL && fact->size == dest->size)
+				memcpy(dest->data, fact->data, dest->size);
+		}
+	}
+}
+
 int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 		struct spa_buffer *const inputs[], uint32_t n_inputs,
 		struct spa_buffer *const outputs[], uint32_t n_outputs)
@@ -2904,6 +3072,9 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 		return -EAGAIN;
 	for (i = 0; i < graph->n_nodes; i++) {
 		struct fgn_node *node = graph->nodes[i];
+		node->cycle_rejected = false;
+		if (node->reports_measurement)
+			node->measurement.flags = 0;
 		for (j = 0; j < node->n_inputs; j++)
 			node->inputs[j]->cycle_buffer = NULL;
 		for (j = 0; j < node->n_outputs; j++) {
@@ -2924,7 +3095,7 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 			continue;
 		}
 		if (inputs[i] == NULL &&
-		    (port->info->flags & SPA_FGN_PORT_FLAG_OPTIONAL))
+		    ((port->info->flags & SPA_FGN_PORT_FLAG_OPTIONAL) || graph->independent_inputs))
 			continue;
 		if ((res = validate_buffer(inputs[i], port, false)) < 0)
 			return res;
@@ -2953,7 +3124,7 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 	for (i = 0; i < n_inputs; i++)
 		if (inputs[i] != NULL && !spa_meta_records_validate(inputs[i]->metas, inputs[i]->n_metas,
 			graph->inputs[i]->info->metas, graph->inputs[i]->info->n_metas)) { res = -EINVAL; goto clear_outputs; }
-	if (publish_graph_property_transaction(graph))
+	if (spa_fgn_graph_apply_pending_properties(graph))
 		status |= SPA_FGN_PROCESS_RESULT_PROPS_CHANGED;
 	if (publish_graph_parameter_transaction(graph))
 		status |= SPA_FGN_PROCESS_RESULT_PROPS_CHANGED;
@@ -2962,7 +3133,12 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 		uint64_t property_revision = node->descriptor->get_prop_revision != NULL
 			? node->descriptor->get_prop_revision(node->instance) : 0;
 		bool ready = true;
+		bool fresh_retained_input = false;
 
+		if ((status & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED) && has_rejected_input(node)) {
+			status |= notify_sample_rejection(node);
+			continue;
+		}
 		for (j = 0; j < node->n_inputs; j++) {
 			struct fgn_port *port = node->inputs[j];
 			struct spa_buffer *buffer = port->source != NULL
@@ -2970,6 +3146,12 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 			if (port->source != NULL && buffer != NULL &&
 			    buffer->datas[0].chunk->size == 0)
 				buffer = NULL;
+			if (port->retained) {
+				if (buffer != NULL)
+					fresh_retained_input = true;
+				else
+					buffer = &port->storage.buffer;
+			}
 			if (buffer == NULL && !(port->info->flags & SPA_FGN_PORT_FLAG_OPTIONAL))
 				ready = false;
 			node->process_inputs[j] = (struct spa_fgn_buffer) {
@@ -2984,7 +3166,7 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 				.format = port->format,
 			};
 		}
-		if (!ready)
+		if (!ready || (node->has_retained_input && !fresh_retained_input))
 			continue;
 		for (j = 0; j < node->n_inputs; j++)
 			if (node->process_inputs[j].buffer != NULL &&
@@ -2996,6 +3178,12 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 			    node->inputs[j]->info->metas, node->inputs[j]->info->n_metas)) { res = -EINVAL; goto clear_outputs; }
 		if (node->output_layouts != NULL)
 			save_output_layouts(node);
+		if (node->measurement_source != NULL) {
+			const struct spa_meta_acquisition_identity *measurement =
+				&node->measurement_source->measurement;
+			node->descriptor->set_measurement(node->instance,
+					measurement->flags == SPA_META_RECORD_VALID ? measurement : NULL);
+		}
 		res = node->descriptor->process(node->instance,
 				node->process_inputs, node->n_inputs,
 				node->process_outputs, node->n_outputs);
@@ -3004,6 +3192,7 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 			    !(node->process_flags & SPA_FGN_PROCESS_FLAG_SAMPLE_REJECTION) ||
 			    (res = validate_rejected_outputs(node)) < 0)
 				goto clear_outputs;
+			node->cycle_rejected = true;
 			status |= SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED;
 		} else {
 			for (j = 0; j < node->n_outputs; j++) {
@@ -3017,6 +3206,11 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 							SPA_FGN_PORT_FLAG_CONDITIONAL)) < 0)
 					goto clear_outputs;
 			}
+			if (node->reports_measurement &&
+			    (!node->descriptor->get_measurement(node->instance, node->process_outputs,
+					node->n_outputs, &node->measurement) ||
+			     !spa_acquisition_identity_equal(&node->measurement, &node->measurement)))
+				node->measurement.flags = 0;
 		}
 		if (node->descriptor->get_prop_revision != NULL) {
 			uint64_t current =
@@ -3025,11 +3219,16 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 			    current != property_revision || (current & 1u) != 0)
 				status |= SPA_FGN_PROCESS_RESULT_PROPS_CHANGED;
 		}
-		if (status & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED) {
+		if ((status & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED) && !graph->independent_inputs) {
+			for (j = i + 1; j < graph->n_nodes; j++)
+				if (has_rejected_input(graph->order[j]))
+					status |= notify_sample_rejection(graph->order[j]);
 			res = status;
 			goto clear_outputs;
 		}
 	}
+	if (graph->independent_inputs)
+		commit_retained_links(graph);
 	return status;
 
 clear_outputs:

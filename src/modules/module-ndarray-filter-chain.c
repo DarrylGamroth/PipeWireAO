@@ -313,6 +313,7 @@ struct impl {
 	bool run_control;
 	bool reset_control;
 	bool fifo_inputs;
+	bool independent_inputs;
 	int64_t last_request_token;
 	int64_t completed_token;
 	int32_t run_control_result;
@@ -554,6 +555,10 @@ static int configure_startup_parameters(struct impl *impl,
 		assigned[input_port] = true;
 		i++;
 	}
+	/* Some declarations replace the same plan for both controls and FITS
+	 * parameters. Adopt the configured controls before preparing the parameter
+	 * replacement so it incorporates those controls into the same plan. */
+	spa_fgn_graph_apply_pending_properties(impl->graph);
 	res = spa_fgn_graph_set_parameters(impl->graph, updates, n_parameters);
 	if (res < 0)
 		pw_log_error("can't prepare startup parameter transaction: %s",
@@ -1165,10 +1170,25 @@ static void publish_completed_outputs(struct impl *impl)
 	}
 }
 
+static bool input_buffer_absent(const struct pw_buffer *buffer)
+{
+	const struct spa_buffer *spa_buffer = buffer->buffer;
+	const struct spa_data *data;
+
+	if (spa_buffer == NULL || spa_buffer->n_datas != 1 || spa_buffer->datas == NULL ||
+	    (uintptr_t)spa_buffer->datas % _Alignof(struct spa_data) != 0)
+		return false;
+	data = &spa_buffer->datas[0];
+	return data->data != NULL && data->chunk != NULL &&
+		(uintptr_t)data->chunk % _Alignof(struct spa_chunk) == 0 &&
+		data->chunk->offset <= data->maxsize && data->chunk->size == 0;
+}
+
 static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 {
 	struct impl *impl = data;
 	bool ready = true;
+	bool have_arrival = false;
 	uint32_t i;
 	int res, feedback_res = 0;
 
@@ -1192,21 +1212,32 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 		}
 		if (impl->fifo_inputs) {
 			buffer = impl->input_buffers[i];
-			if (buffer == NULL)
-				buffer = pw_filter_dequeue_buffer(port);
+			while (buffer == NULL && (next = pw_filter_dequeue_buffer(port)) != NULL) {
+				if (impl->independent_inputs && input_buffer_absent(next))
+					pw_filter_queue_buffer(port, next);
+				else
+					buffer = next;
+			}
 		} else {
 			while ((next = pw_filter_dequeue_buffer(port)) != NULL) {
+				if (impl->independent_inputs && input_buffer_absent(next)) {
+					pw_filter_queue_buffer(port, next);
+					continue;
+				}
 				if (buffer != NULL)
 					pw_filter_queue_buffer(port, buffer);
 				buffer = next;
 			}
 		}
 		impl->input_buffers[i] = buffer;
-		if (buffer != NULL)
+		if (buffer != NULL) {
 			impl->process_inputs[i] = buffer->buffer;
-		else if (!(port->flags & SPA_FGN_PORT_FLAG_OPTIONAL))
+			have_arrival = true;
+		} else if (!impl->independent_inputs && !(port->flags & SPA_FGN_PORT_FLAG_OPTIONAL))
 			ready = false;
 	}
+	if (impl->independent_inputs && !have_arrival)
+		ready = false;
 	for (i = 0; i < impl->n_outputs; i++) {
 		struct pw_buffer *buffer;
 
@@ -1240,7 +1271,8 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
 		fgn_process_trace_end(&impl->process_trace, record, res);
 #endif
-		if (res >= 0 && !(res & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED))
+		if (res >= 0 && (impl->independent_inputs ||
+		    !(res & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED)))
 			feedback_res = commit_feedback_bridges(impl);
 		if (feedback_res < 0) {
 			/* The graph succeeded and its outputs were complete before the
@@ -1281,7 +1313,8 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 		}
 		/* Queueing an output buffer publishes it. Keep the outputs for the next
 		 * sample after rejection, or until teardown after a fatal error. */
-		if (res >= 0 && !(res & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED))
+		if (res >= 0 && (impl->independent_inputs ||
+		    !(res & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED)))
 			publish_completed_outputs(impl);
 	}
 	if (ready || !impl->fifo_inputs)
@@ -1296,6 +1329,17 @@ static int prepare_process_thread(struct spa_loop *loop SPA_UNUSED,
 	struct impl *impl = user_data;
 
 	return spa_fgn_graph_prepare_process_thread(impl->graph);
+}
+
+static int apply_graph_properties(struct spa_loop *loop SPA_UNUSED,
+		bool async SPA_UNUSED, uint32_t seq SPA_UNUSED,
+		const void *data SPA_UNUSED, size_t size SPA_UNUSED,
+		void *user_data)
+{
+	struct impl *impl = user_data;
+
+	spa_fgn_graph_apply_pending_properties(impl->graph);
+	return 0;
 }
 
 static int update_graph_processing(struct impl *impl,
@@ -1484,9 +1528,19 @@ static void filter_param_changed(void *data, void *port_data,
 					"transaction is pending");
 			return;
 		}
-		if (res >= 0)
+		if (res >= 0 && impl->independent_inputs &&
+		    impl->actual_state == PW_AO_RUN_CONTROL_STATE_RUNNING) {
+			struct pw_loop *data_loop = pw_filter_get_data_loop(impl->filter);
+
+			res = data_loop == NULL ? -EIO :
+				pw_loop_invoke(data_loop, apply_graph_properties,
+						0, NULL, 0, true, impl);
+			if (res >= 0)
+				schedule_param_publication(impl);
+		} else if (res >= 0) {
 			atomic_store_explicit(&impl->publish_after_process, true,
 					memory_order_release);
+		}
 	} else {
 		return;
 	}
@@ -1638,14 +1692,21 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 			SPA_POD_Int(sizeof(struct spa_meta_header)),
 			SPA_PARAM_META_required, SPA_POD_Bool(true));
 	if (!(info->flags & SPA_FGN_PORT_FLAG_PARAMETER))
-		for (uint32_t i = 0; i < info->n_metas; i++)
+		for (uint32_t i = 0; i < info->n_metas; i++) {
+			const struct spa_meta_requirement *record = &info->metas[i];
+			/* Independent sources may offer different optional facts. A
+			 * plugin still rejects a valid fact it could not preserve. */
+			bool required = (record->flags & SPA_META_REQUIREMENT_REQUIRED) ||
+				(!impl->independent_inputs && direction == SPA_DIRECTION_OUTPUT &&
+				 info->propagation == SPA_META_PROPAGATION_PRESERVE &&
+				 !spa_meta_type_is_transport_owned(record->type));
+
 			params[n_params++] = spa_pod_builder_add_object(&builder,
 				SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
-				SPA_PARAM_META_type, SPA_POD_Id(info->metas[i].type),
-				SPA_PARAM_META_size, SPA_POD_Int(info->metas[i].size),
-				SPA_PARAM_META_required, SPA_POD_Bool((info->metas[i].flags & SPA_META_REQUIREMENT_REQUIRED) ||
-				 (direction == SPA_DIRECTION_OUTPUT && info->propagation == SPA_META_PROPAGATION_PRESERVE &&
-				  !spa_meta_type_is_transport_owned(info->metas[i].type))));
+				SPA_PARAM_META_type, SPA_POD_Id(record->type),
+				SPA_PARAM_META_size, SPA_POD_Int(record->size),
+				SPA_PARAM_META_required, SPA_POD_Bool(required));
+		}
 
 	for (uint32_t i = 0; i < n_params; i++)
 		if (params[i] == NULL) {
@@ -1900,6 +1961,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	}
 	impl->n_inputs = spa_fgn_graph_get_n_inputs(impl->graph);
 	impl->n_outputs = spa_fgn_graph_get_n_outputs(impl->graph);
+	impl->independent_inputs = spa_fgn_graph_has_independent_inputs(impl->graph);
 	if ((res = configure_feedback_bridges(impl, properties)) < 0) {
 		pw_log_error("can't configure feedback bridges: %s", spa_strerror(res));
 		goto error;

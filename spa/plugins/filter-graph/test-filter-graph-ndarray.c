@@ -693,6 +693,10 @@ static void test_sample_rejection(const char *plugin)
 		assert(downstream.chunk.size == 0);
 		assert(independent.chunk.size == 0 && independent.values[0] == 0.0f);
 		assert(upstream.values[0] == 1.0f);
+		assert(get_long_property(graph, "upstream:value") == 0);
+		assert(get_long_property(graph, "independent:value") == 0);
+		assert(get_long_property(graph, "downstream:value") ==
+				(cases[i].expected >= 0 ? 1 : 0));
 		if (cases[i].expected >= 0) {
 			assert(get_long_property(graph, "reject:value") == 1);
 			input.header.flags = 0;
