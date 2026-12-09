@@ -120,7 +120,13 @@ struct spa_fgn_link_info {
  * An independent-inputs graph can process any subset of its data inputs.
  * A link with retain=true supplies its last complete payload, initially zero,
  * when its source is silent. The receiving node runs only when at least one
- * of its retained links has a fresh payload.
+ * of its retained links has a fresh payload. Retained links in one graph
+ * converge on one node. Shared outputs carry their own acquisition identity
+ * and sequence, with a reference timestamp from the triggering acquisition
+ * when available. Independent branch outputs may opt in to camera timestamp
+ * passthrough with `camera-reference-timestamp = true`.
+ * A controller node may select an upstream measurement with
+ * `measurement-source`. The required path must use current-cycle data.
  */
 int spa_fgn_graph_new(const char *config, struct spa_fgn_graph **graph);
 bool spa_fgn_graph_has_independent_inputs(const struct spa_fgn_graph *graph);
