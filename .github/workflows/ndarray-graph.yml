@@ -32,7 +32,8 @@ jobs:
       - name: Test native graph execution and private-core negotiation
         run: |
           meson test -C build --print-errorlogs \
-            spa-filter-graph-ndarray-c spa-filter-graph-ndarray-retained-c \
+            spa-filter-graph-ndarray-c spa-filter-graph-ndarray-group-c \
+            spa-filter-graph-ndarray-retained-c \
             spa-filter-graph-ndarray-rust pw-test-ndarray-filter-chain-parameter \
             pw-test-ndarray-filter-chain-rate pw-test-ndarray-filter-chain-feedback \
             pw-test-ndarray-filter-chain-props pw-test-ndarray-filter-chain-buffer-removal \

@@ -33,11 +33,13 @@ static void init_fixture(struct fixture *fixture)
 		struct feedback_bridge *bridge = &fixture->bridges[i];
 
 		bridge->input.memory = fixture->input_values[i];
+		bridge->input.data.data = bridge->input.memory;
 		bridge->input.size = sizeof(fixture->input_values[i]);
 		bridge->input.header = (struct spa_meta_header) {
 			.pts = SPA_TIME_INVALID,
 		};
 		bridge->output.memory = fixture->output_values[i];
+		bridge->output.data.data = bridge->output.memory;
 		bridge->output.size = sizeof(fixture->output_values[i]);
 		for (j = 0; j < SPA_N_ELEMENTS(fixture->input_values[i]); j++) {
 			fixture->input_values[i][j] = (float)(10 * (i + 1) + j);
@@ -53,6 +55,10 @@ static void assert_inputs_unchanged(const struct fixture *fixture,
 	uint32_t i;
 
 	for (i = 0; i < SPA_N_ELEMENTS(fixture->bridges); i++) {
+		assert(fixture->bridges[i].input.memory == fixture->input_values[i]);
+		assert(fixture->bridges[i].output.memory == fixture->output_values[i]);
+		assert(fixture->bridges[i].input.data.data == fixture->input_values[i]);
+		assert(fixture->bridges[i].output.data.data == fixture->output_values[i]);
 		assert(memcmp(fixture->input_values[i], expected_values[i],
 				sizeof(fixture->input_values[i])) == 0);
 		assert(memcmp(&fixture->bridges[i].input.header, &expected_headers[i],
@@ -127,6 +133,76 @@ static void test_rejected_outputs_do_not_partially_update(void)
 	fixture.bridges[1].output.chunk.size = fixture.bridges[1].output.size - sizeof(float);
 	assert(commit_feedback_bridges(&fixture.impl) == -ENODATA);
 	assert_inputs_unchanged(&fixture, expected_values, expected_headers);
+}
+
+static void test_success_rotates_payloads_and_reset(void)
+{
+	struct impl impl = { .n_feedback_bridges = 2 };
+	void *initial_inputs[2], *initial_outputs[2];
+	uint32_t i, cycle, j;
+
+	impl.feedback_bridges = calloc(impl.n_feedback_bridges,
+			sizeof(*impl.feedback_bridges));
+	assert(impl.feedback_bridges != NULL);
+	for (i = 0; i < impl.n_feedback_bridges; i++) {
+		struct feedback_bridge *bridge = &impl.feedback_bridges[i];
+		assert(init_feedback_buffer(&bridge->input, 4 * sizeof(float),
+				sizeof(float), true, NULL) == 0);
+		assert(init_feedback_buffer(&bridge->output, 4 * sizeof(float),
+				sizeof(float), false, NULL) == 0);
+		initial_inputs[i] = bridge->input.memory;
+		initial_outputs[i] = bridge->output.memory;
+	}
+	for (cycle = 0; cycle < 3; cycle++) {
+		for (i = 0; i < impl.n_feedback_bridges; i++) {
+			struct feedback_bridge *bridge = &impl.feedback_bridges[i];
+			float *values = bridge->output.data.data;
+			for (j = 0; j < 4; j++)
+				values[j] = 100 * cycle + 10 * i + j + 1;
+			bridge->output.header.seq = 100 * cycle + i;
+			bridge->output.chunk.size = bridge->output.size;
+		}
+		assert(commit_feedback_bridges(&impl) == 0);
+		for (i = 0; i < impl.n_feedback_bridges; i++) {
+			struct feedback_bridge *bridge = &impl.feedback_bridges[i];
+			const float *values = bridge->input.data.data;
+			assert(bridge->input.memory == (cycle % 2 == 0 ?
+					initial_outputs[i] : initial_inputs[i]));
+			assert(bridge->output.memory == (cycle % 2 == 0 ?
+					initial_inputs[i] : initial_outputs[i]));
+			assert(bridge->input.data.data == bridge->input.memory);
+			assert(bridge->output.data.data == bridge->output.memory);
+			assert(bridge->input.data.chunk == &bridge->input.chunk);
+			assert(bridge->output.data.chunk == &bridge->output.chunk);
+			assert(bridge->input.buffer.datas == &bridge->input.data);
+			assert(bridge->output.buffer.datas == &bridge->output.data);
+			assert(bridge->input.metas[0].data == &bridge->input.header);
+			assert(bridge->output.metas[0].data == &bridge->output.header);
+			assert(bridge->input.header.seq == 100 * cycle + i);
+			assert(bridge->input.chunk.size == bridge->input.size);
+			assert(bridge->output.chunk.size == bridge->output.size);
+			for (j = 0; j < 4; j++)
+				assert(values[j] == 100 * cycle + 10 * i + j + 1);
+			bridge->output.chunk.size = 0;
+		}
+		assert(commit_feedback_bridges(&impl) == 0);
+		for (i = 0; i < impl.n_feedback_bridges; i++)
+			assert(impl.feedback_bridges[i].input.memory == (cycle % 2 == 0 ?
+					initial_outputs[i] : initial_inputs[i]));
+	}
+	reset_feedback_bridges(&impl);
+	for (i = 0; i < impl.n_feedback_bridges; i++) {
+		struct feedback_bridge *bridge = &impl.feedback_bridges[i];
+		const float *values = bridge->input.data.data;
+		for (j = 0; j < 4; j++)
+			assert(values[j] == 0);
+		assert(bridge->input.header.pts == SPA_TIME_INVALID);
+		assert(bridge->input.header.seq == 0);
+		assert(bridge->input.chunk.size == bridge->input.size);
+		assert(bridge->output.chunk.size == 0);
+	}
+	clear_feedback_bridges(&impl);
+	assert(impl.feedback_bridges == NULL && impl.n_feedback_bridges == 0);
 }
 
 static void test_retained_input_removal(void)
@@ -364,6 +440,7 @@ int main(int argc, char *argv[])
 	test_first_all_absent_preserves_initial_zeros();
 	test_later_all_absent_preserves_feedback_and_metadata();
 	test_rejected_outputs_do_not_partially_update();
+	test_success_rotates_payloads_and_reset();
 	test_retained_input_removal();
 	test_feedback_error_publication(argv[1]);
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE

@@ -35,6 +35,93 @@ extern "C" {
 /** Symbol exported by an ndarray plugin library. */
 #define SPA_FGN_PLUGIN_ENTRY_NAME "spa_filter_graph_ndarray_plugin_get_interface"
 
+/** Optional cold, synchronous execution-group extension; ABI 8 is unchanged. */
+#define SPA_FGN_PREPARE_GROUP_NAME "spa_fgn_prepare_group"
+#define SPA_FGN_GROUP_INPUT_FEEDBACK (1u << 0)
+#define SPA_FGN_GROUP_INPUT_PARAMETER (1u << 1)
+#define SPA_FGN_GROUP_OUTPUT_VISIBLE (1u << 0)
+#define SPA_FGN_GROUP_OUTPUT_FEEDBACK (1u << 1)
+
+struct spa_fgn_group_input {
+	uint32_t node; /**< group-local producer ordinal, or UINT32_MAX outside */
+	uint32_t port; /**< producer OUTPUT ordinal, UINT32_MAX when unknown */
+	uint32_t flags;
+};
+
+struct spa_fgn_group_node {
+	const struct spa_fgn_descriptor *descriptor; /**< owner of this instance */
+	void *instance;
+	const struct spa_fgn_group_input *inputs; /**< INPUT ordinal order */
+	uint32_t n_inputs;
+	const uint32_t *outputs; /**< flags in OUTPUT ordinal order */
+	uint32_t n_outputs;
+};
+
+#define SPA_FGN_GROUP_RETRY 1
+
+struct spa_fgn_group_output {
+	void *data;
+	size_t size;
+};
+
+/**
+ * The host lends aligned, disjoint payloads at their chunk offsets. The input
+ * is the single non-parameter, non-feedback graph input. Outputs are all
+ * VISIBLE or FEEDBACK ports in node and output ordinal order. A port with
+ * both flags appears once. Sizes are exact format extents in bytes.
+ *
+ * Zero commits all payloads. The host owns metadata and chunk publication.
+ * SPA_FGN_GROUP_RETRY requests ordinary callbacks on this same frame, with
+ * no committed state or output. Negative errors fail the entire frame.
+ * destroy runs quiescently before any instance cleanup.
+ */
+struct spa_fgn_group_execution {
+	void *data;
+	int (*process)(void *data, const void *input, size_t size,
+			const struct spa_fgn_group_output *outputs, uint32_t n_outputs);
+	void (*destroy)(void *data);
+};
+
+/**
+ * An optional library symbol with this signature prepares nodes in processing
+ * order. All arguments are borrowed for the call. Zero accepts the entire
+ * group; -ENOTSUP declines without installing state. Any other error aborts
+ * activation. Every failure MUST leave all instances ungrouped.
+ *
+ * A symbol lookup may also find a dependency. The plugin MUST check that
+ * every descriptor belongs to its registry before accessing its instances.
+ * Preparation runs quiescently, after startup properties and parameters
+ * are published and their available adoption hooks run, before activation.
+ * Legacy plugins without an adoption hook MUST adopt their own committed
+ * replacements before capturing group state. Ordinary callbacks and cleanup
+ * remain in force. The plugin owns group lifetime through instance cleanup.
+ * It MUST preserve per-node chunk, metadata, readiness and error behavior,
+ * including metadata on outputs whose payload remains private to the group.
+ * Output VISIBLE requires host-readable payload; FEEDBACK requires payload
+ * for the host's explicit one-cycle delay, even without VISIBLE. Feedback
+ * input edges may refer forward in processing order. Accepted groups cannot
+ * receive property or parameter updates until graph reconstruction.
+ *
+ * A non-NULL execution offers whole-graph publication. On success fill the
+ * execution table and guarantee the current input facts on all outputs,
+ * no process-time property revisions and equivalent private feedback state.
+ * The host checks layouts before process and may use member callbacks on
+ * any frame. Both paths must share state, reset and error handling. Decline
+ * if a member requires a slot for an absent optional native fact.
+ * With NULL execution the host offers grouped member callbacks only. It
+ * can make this offer after a publication offer returns -ENOTSUP.
+ *
+ * A sample-rejecting descriptor is only offered in a complete graph.
+ * On SPA_FGN_SAMPLE_REJECTED preserve rejection notifications and do not
+ * advance private feedback. The host withdraws outputs and skips feedback.
+ * Member callbacks preserve earlier nodes' ordinary local state commits.
+ * Other process errors in a private feedback
+ * group require resetting every node and host feedback bridge. Activation
+ * and reset must keep group caches consistent with ordinary nodes.
+ */
+typedef int (*spa_fgn_prepare_group_func)(const struct spa_fgn_group_node *nodes,
+		uint32_t n_nodes, struct spa_fgn_group_execution *execution);
+
 /** Maximum UTF-8 byte length of a descriptor, port, or property local name. */
 #define SPA_FGN_LOCAL_NAME_MAX 255u
 

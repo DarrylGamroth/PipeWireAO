@@ -765,6 +765,9 @@ static int configure_feedback_bridges(struct impl *impl,
 		    (res = init_feedback_buffer(&bridge->output, output_size,
 				output_stride, false, output_info)) < 0)
 			goto error;
+		if ((res = spa_fgn_graph_bind_feedback(impl->graph,
+				bridge->input_port, bridge->output_port)) < 0)
+			goto error;
 		index++;
 	}
 	return 0;
@@ -817,9 +820,12 @@ static int commit_feedback_bridges(struct impl *impl)
 		return 0;
 	for (i = 0; i < impl->n_feedback_bridges; i++) {
 		struct feedback_bridge *bridge = &impl->feedback_bridges[i];
+		void *memory = bridge->input.memory;
 
-		memcpy(bridge->input.memory, bridge->output.memory,
-				bridge->input.size);
+		/* Both payload allocations have the same size and stride. Keep the
+		 * buffer layouts in place and exchange ownership of their payloads. */
+		bridge->input.data.data = bridge->input.memory = bridge->output.memory;
+		bridge->output.data.data = bridge->output.memory = memory;
 		bridge->input.header = bridge->output.header;
 	}
 	return 0;
