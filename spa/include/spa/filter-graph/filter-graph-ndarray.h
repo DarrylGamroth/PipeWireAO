@@ -117,6 +117,8 @@ struct spa_fgn_link_info {
  * aggregates or otherwise conditionally publishes output. An optional
  * top-level `workers = { helpers = N }` object selects zero through 63
  * persistent polling helpers; omission selects the serial executor.
+ * `execution-groups = true` enables optional same-library cold preparation;
+ * omission leaves ordinary execution in place.
  * An independent-inputs graph can process any subset of its data inputs.
  * A link with retain=true supplies its last complete payload, initially zero,
  * when its source is silent. The receiving node runs only when at least one
@@ -230,6 +232,18 @@ int spa_fgn_graph_set_parameters(struct spa_fgn_graph *graph,
 		const struct spa_fgn_parameter_update *updates,
 		uint32_t n_updates);
 
+/** Annotate a host-private one-cycle feedback binding before first activation.
+ * The host remains responsible for supplying and committing delay buffers.
+ * On synchronized graphs, a corrupt or empty chunk or a corrupt or gap
+ * Header on an arriving data input rejects the sample before any node runs.
+ * A discontinuity alone does not invalidate the current payload.
+ */
+int spa_fgn_graph_bind_feedback(struct spa_fgn_graph *graph,
+		uint32_t input_port, uint32_t output_port);
+
+/** With execution-groups=true, first activation adopts pending startup state
+ * and prepares optional same-library execution groups before activating nodes.
+ */
 int spa_fgn_graph_activate(struct spa_fgn_graph *graph);
 
 /**
@@ -250,7 +264,7 @@ enum spa_fgn_process_result {
 	SPA_FGN_PROCESS_RESULT_NONE = 0,
 	/** At least one externally visible property value changed. */
 	SPA_FGN_PROCESS_RESULT_PROPS_CHANGED = (1u << 0),
-	/** A plugin rejected this sample. No output may be published. */
+	/** The graph or a plugin rejected the sample. Synchronized graphs publish nothing. */
 	SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED = (1u << 1),
 };
 

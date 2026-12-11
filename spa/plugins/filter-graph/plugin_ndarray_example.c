@@ -120,6 +120,7 @@ static const struct spa_fgn_port_info ports[] = {
 		.index = 1,
 		.direction = SPA_DIRECTION_OUTPUT,
 		.name = "out",
+		.propagation = SPA_META_PROPAGATION_PRESERVE,
 	},
 	{
 		.struct_size = sizeof(struct spa_fgn_port_info),
@@ -1139,12 +1140,20 @@ static const struct spa_fgn_descriptor dense_descriptor = {
 	.process = dense_process,
 };
 
+#ifdef SPA_FGN_TEST_GROUP
+static struct spa_fgn_descriptor rejecting_descriptor;
+#endif
+
 static const struct spa_fgn_descriptor *find_descriptor(const char *name)
 {
 	uint32_t i;
 
 	if (name == NULL)
 		return NULL;
+#ifdef SPA_FGN_TEST_GROUP
+	if (spa_streq(name, "reject-scale-f32"))
+		return &rejecting_descriptor;
+#endif
 	if (spa_streq(name, metadata_descriptor.name))
 		return &metadata_descriptor;
 	if (spa_streq(name, descriptor.name))

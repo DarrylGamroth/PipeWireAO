@@ -1087,3 +1087,68 @@ panic/exception containment, parameter/property frame-boundary equivalence,
 unload stress, and numerical fixtures shared with native execution. Until
 those gates close, Julia is supported for native simulation and off-loop
 preparation but is not claimed as a hard-real-time FGN plugin.
+
+## Optional execution groups
+
+`execution-groups = true` opts into cold preparation of connected, adjacent
+nodes loaded from the same shared library. The default is false. First graph
+activation publishes and adopts pending startup properties and parameters,
+then looks up `spa_fgn_prepare_group` in each candidate library. Missing
+symbols and `-ENOTSUP` preserve ordinary node execution. Other preparation
+errors fail activation. A declined or failed preparation must leave instances
+unchanged. Accepted groups remain installed through stop/start until graph
+reconstruction. Property and parameter updates targeting their nodes return
+`-EBUSY` before plugin preparation.
+
+The extension uses `spa_fgn_group_node` from `ndarray-plugin.h`. It does not
+change plugin ABI 8. Before interpreting an instance, check that its
+`descriptor` belongs to the plugin. The dynamic loader can also resolve
+extension symbols in a dependency. Nodes occur in host
+processing order. Input and output arrays use direction-specific port
+ordinals, not descriptor port indices. Each input identifies its producer's
+local node ordinal and output ordinal. An outside producer uses `UINT32_MAX`.
+Parameter inputs carry `SPA_FGN_GROUP_INPUT_PARAMETER`. Host-private feedback
+inputs carry `SPA_FGN_GROUP_INPUT_FEEDBACK` and can identify a later producer.
+The filter-chain module annotates its explicit feedback bridges before first
+activation. Other hosts can use `spa_fgn_graph_bind_feedback`.
+
+Output `SPA_FGN_GROUP_OUTPUT_VISIBLE` requires a host-readable payload for an
+external port or a consumer outside the group. A privately bound feedback
+output instead carries `SPA_FGN_GROUP_OUTPUT_FEEDBACK`, which also requires a
+host-readable payload for the host delay copy. Both flags apply if a feedback
+output additionally feeds an outside consumer. An internal output with neither
+flag can retain its payload privately, but must still publish its ordinary
+chunk and metadata for the host's per-node validation and scheduling.
+
+For a complete graph the host can offer one publication callback by passing
+writable `spa_fgn_group_execution` storage. On success the plugin supplies
+`process`, `destroy` and private data. The host validates the single data input,
+all output payload ranges and metadata before replay. On success it publishes
+the output sizes together and forwards the input facts. The host destroys the
+execution once before cleaning up any member.
+
+A null execution pointer offers grouped member callbacks only. The host can
+make this offer after a publication decline or when the candidate is a
+subgraph. The first member can run the combined work and subsequent members
+can publish cached results. Both modes share state and reset behavior.
+Incompatible per-frame layouts use member callbacks. `SPA_FGN_GROUP_RETRY`
+also requests member processing of the same frame before any state or
+payload commits.
+
+Candidates exclude independent-input graphs, retained inputs, optional
+ordinary inputs, conditional outputs or scheduling, and measurement producers
+or consumers. After the first node, ordinary inputs must come from earlier
+nodes in the candidate. Feedback and parameter inputs are also allowed.
+
+A group with a sample-rejecting descriptor must cover the complete graph.
+The plugin must preserve rejection notifications and leave private feedback
+unchanged. Member callbacks preserve earlier nodes' ordinary local commits.
+The host withdraws every output and skips the feedback update.
+An unflagged publication returning the same error remains a process failure.
+The plugin must decline a group if it cannot preserve these guarantees.
+
+Other process failures in private feedback groups require a reset of all
+nodes and feedback bridges. The filter-chain module latches processing off
+until a stopped reset zeroes every bridge and resets every node. Stop/start
+alone preserves this latch. Hosts must exclude feedback groups when other
+nodes can suppress a commit by skipping work or rejecting a sample.

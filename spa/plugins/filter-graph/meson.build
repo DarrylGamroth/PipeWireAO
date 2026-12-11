@@ -31,6 +31,29 @@ if get_option('tests').allowed()
     install : false,
   )
 
+  spa_filter_graph_plugin_ndarray_test_group = shared_library(
+    'spa-filter-graph-ndarray-test-group',
+    [ 'plugin_ndarray_test_group.c' ],
+    include_directories : [configinc],
+    dependencies : [ spa_dep, mathlib, pthread_lib ],
+    install : false,
+  )
+  ndarray_filter_graph_group_test = executable('test-filter-graph-ndarray-group',
+    [ 'test-filter-graph-ndarray-group.c' ],
+    include_directories : [configinc],
+    dependencies : [ spa_dep, dl_lib ],
+    link_with : ndarray_filter_graph,
+    install : false,
+  )
+  test('spa-filter-graph-ndarray-group-c', ndarray_filter_graph_group_test,
+    args : [spa_filter_graph_plugin_ndarray_test_group.full_path(),
+            spa_filter_graph_plugin_ndarray_example.full_path(),
+            spa_filter_graph_plugin_ndarray_test_unstable.full_path()],
+    depends : [spa_filter_graph_plugin_ndarray_test_group,
+               spa_filter_graph_plugin_ndarray_example,
+               spa_filter_graph_plugin_ndarray_test_unstable],
+  )
+
   ndarray_filter_graph_test = executable('test-filter-graph-ndarray',
     [ 'test-filter-graph-ndarray.c' ],
     include_directories : [configinc],

@@ -1708,6 +1708,17 @@ static void test_independent_metadata(const char *plugin)
 		}
 		assert(left.identity.sequence==UINT64_MAX && input.opaque==UINT64_MAX);
 	}
+	/* Distinct output descriptors must not share mutable payload or metadata. */
+	right.frame.data.data = &left.frame.values[1];
+	right.frame.data.maxsize = 4 * sizeof(float);
+	assert(spa_fgn_graph_process(graph, inputs, 1, outputs, 2) == -EINVAL);
+	right.frame.data.data = right.frame.values;
+	right.frame.data.maxsize = sizeof(right.frame.values);
+	assert(spa_fgn_graph_process(graph, inputs, 1, outputs, 2) >= 0);
+	right.metas[0].data = &left.frame.header;
+	assert(spa_fgn_graph_process(graph, inputs, 1, outputs, 2) == -EINVAL);
+	right.metas[0].data = &right.frame.header;
+	assert(spa_fgn_graph_process(graph, inputs, 1, outputs, 2) >= 0);
 	input.identity.flags=0; /* Missing required facts reject before any node executes. */
 	assert(spa_fgn_graph_process(graph,inputs,1,outputs,2)==-EINVAL);
 	assert(left.frame.chunk.size==0 && right.frame.chunk.size==0);
