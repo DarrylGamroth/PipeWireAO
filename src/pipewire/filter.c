@@ -2046,7 +2046,8 @@ static bool same_driver(struct filter *impl)
 {
 	struct pw_node_activation *a = impl->this.node->rt.target.activation;
 
-	return impl->completion.driver_id == SPA_ATOMIC_LOAD(a->driver_id) &&
+	return SPA_ATOMIC_LOAD(a->publication_window) != PW_PUBLICATION_REQUESTED &&
+		impl->completion.driver_id == SPA_ATOMIC_LOAD(a->driver_id) &&
 		impl->completion.driver_id == SPA_ATOMIC_LOAD(a->active_driver_id);
 }
 

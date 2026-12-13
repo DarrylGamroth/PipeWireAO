@@ -364,9 +364,10 @@ struct pw_loop *pw_filter_get_data_loop(struct pw_filter *filter);
  * Requires a non-polling data loop and a driver supporting publication windows.
  * The configured margin must cover the remaining work after can_publish.
  * A successful claim excludes driver reset until this activation finishes.
- * A concurrent driver trigger returns -EBUSY. Keep callback data and the
- * worker alive through disconnect. Reconnecting with work outstanding is
- * unsupported. */
+ * An event-driven driver retries an overlapping trigger on its own loop.
+ * Driver stop cancels unclaimed results. An existing claim may finish.
+ * Keep callback data and the worker alive through disconnect. Reconnecting
+ * with work outstanding is unsupported. */
 int pw_filter_enable_completion(struct pw_filter *filter, uint64_t timeout_ns,
 		uint64_t margin_ns, void (*ready)(void *, bool), void *data);
 /** Data-loop only. Defer during process, check again immediately before commit. */

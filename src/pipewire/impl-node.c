@@ -87,6 +87,9 @@ struct impl {
 	char *link_group;
 	char *sync_group;
 	bool deferred;
+	struct spa_source *publication_retry;
+	int publication_status;
+	bool publication_pending;
 	uint32_t reliable_output_ports;	/* data-loop owned */
 };
 
@@ -277,6 +280,17 @@ static int ensure_poll_error_source(struct pw_impl_node *node)
 
 static int poll_process_node(void *data);
 static int node_ready(void *data, int status);
+
+static void retry_publication(void *data, uint64_t count SPA_UNUSED)
+{
+	struct impl *impl = data;
+
+	if (impl->publication_pending) {
+		impl->publication_pending = false;
+		node_ready(&impl->this, impl->publication_status);
+	}
+}
+
 static void flush_reliable_input_returns(struct pw_impl_node *node);
 static void flush_reliable_retry(struct pw_impl_node *node);
 
@@ -437,6 +451,13 @@ do_node_prepare(struct spa_loop *loop, bool async, uint32_t seq,
 					&this->poll_source)) < 0)
 			return res;
 	} else if (!this->remote) {
+		if (this->driver) {
+			struct impl *impl = SPA_CONTAINER_OF(this, struct impl, this);
+			impl->publication_retry = pw_loop_add_timer(this->data_loop,
+					retry_publication, impl);
+			if (!impl->publication_retry)
+				return -EIO;
+		}
 		/* clear the eventfd in case it was written to while the node was stopped */
 		res = spa_system_eventfd_read(this->rt.target.system, this->source.fd, &dummy);
 		if (SPA_UNLIKELY(res != -EAGAIN && res != 0))
@@ -512,9 +533,32 @@ do_node_unprepare(struct spa_loop *loop, bool async, uint32_t seq,
 	else if (!this->remote)
 		spa_loop_remove_source(loop, &this->source);
 
-	spa_list_for_each(t, &this->rt.target_list, link)
+	spa_list_for_each(t, &this->rt.target_list, link) {
+		/* Cancel an unclaimed result even if the follower has not
+		 * received its own pause yet. An existing claim may finish. */
+		if (this->driver_node == this &&
+		    SPA_ATOMIC_LOAD(t->activation->driver_id) == this->info.id &&
+		    SPA_ATOMIC_LOAD(t->activation->active_driver_id) == this->info.id)
+			SPA_ATOMIC_CAS(t->activation->publication_window,
+					PW_PUBLICATION_OPEN, PW_PUBLICATION_REQUESTED);
 		deactivate_target(this, t, trigger);
+	}
 
+	struct impl *impl = SPA_CONTAINER_OF(this, struct impl, this);
+	if (impl->publication_retry) {
+		if (impl->publication_pending && (impl->publication_status & SPA_STATUS_HAVE_DATA)) {
+			struct pw_impl_port *port;
+
+			/* The producer staged this frame but the tee never ran.
+			 * Preserve the ID for recycling on the next process. */
+			spa_list_for_each(port, &this->rt.output_mix, rt.node_link)
+				if (port->rt.io.status == SPA_STATUS_HAVE_DATA)
+					port->rt.io.status = SPA_STATUS_NEED_DATA;
+		}
+		impl->publication_pending = false;
+		pw_loop_destroy_source(this->data_loop, impl->publication_retry);
+		impl->publication_retry = NULL;
+	}
 	this->rt.prepared = false;
 	this->row_cycle_inflight = false;
 	this->rt.reliable_retry_dispatched = false;
@@ -2762,13 +2806,39 @@ static int node_ready(void *data, int status)
 		     driver_has_source_row(node)))
 			goto retry;
 	}
+	struct impl *impl = SPA_CONTAINER_OF(node, struct impl, this);
+	/* A fresh driver callback supersedes any still scheduled retry. */
+	impl->publication_pending = false;
 	/* Close every deferred follower before changing any pending count.
 	 * Removal of a client also removes its gate from this list. */
 	spa_list_for_each(t, &driver->rt.target_list, link) {
 		if (SPA_UNLIKELY(!pw_node_activation_close_window(t->activation))) {
 			struct pw_node_target *other;
-			spa_list_for_each(other, &driver->rt.target_list, link)
-				pw_node_activation_open_window(other->activation);
+			/* Roll back only windows closed before this target.
+			 * A request needs a successful new activation. */
+			spa_list_for_each(other, &driver->rt.target_list, link) {
+				if (other == t)
+					break;
+				SPA_ATOMIC_CAS(other->activation->publication_window,
+						PW_PUBLICATION_CLOSING, PW_PUBLICATION_OPEN);
+			}
+			if (impl->publication_retry) {
+				/* A stream may already have acknowledged the previous
+				 * trigger. Retain this one until the follower releases
+				 * its claim, without calling the source process again. */
+				struct timespec delay = { .tv_nsec = 10000 };
+				int res = pw_loop_update_timer(node->data_loop,
+						impl->publication_retry, &delay, NULL, false);
+				if (res < 0)
+					return res;
+				impl->publication_status = status;
+				impl->publication_pending = true;
+				node_ready_trace_add(node, 'B', t->id, SPA_ATOMIC_LOAD(a->status),
+						state->pending, state->required);
+				return 0;
+			}
+			if (node->row_transport)
+				goto retry;
 			return -EBUSY;
 		}
 	}
