@@ -2046,7 +2046,8 @@ static bool same_driver(struct filter *impl)
 {
 	struct pw_node_activation *a = impl->this.node->rt.target.activation;
 
-	return SPA_ATOMIC_LOAD(a->publication_window) != PW_PUBLICATION_REQUESTED &&
+	uint32_t window = SPA_ATOMIC_LOAD(a->publication_window);
+	return window != PW_PUBLICATION_REQUESTED && window != PW_PUBLICATION_STOPPED &&
 		impl->completion.driver_id == SPA_ATOMIC_LOAD(a->driver_id) &&
 		impl->completion.driver_id == SPA_ATOMIC_LOAD(a->active_driver_id);
 }
@@ -2146,8 +2147,10 @@ int pw_filter_defer(struct pw_filter *filter)
 
 	if (!c->processing || c->pending || !c->timer || !c->io)
 		return -EINVAL;
-	if (SPA_ATOMIC_LOAD(filter->node->rt.target.activation->publication_window) <
-	    PW_PUBLICATION_OPEN)
+	/* A stop during process revokes publication but still permits
+	 * draining the worker. An unsupported driver never opened a window. */
+	uint32_t window = SPA_ATOMIC_LOAD(filter->node->rt.target.activation->publication_window);
+	if (window == PW_PUBLICATION_NONE || window == PW_PUBLICATION_REQUESTED)
 		return -ENOTSUP;
 	at.tv_sec = c->deadline / SPA_NSEC_PER_SEC;
 	at.tv_nsec = c->deadline % SPA_NSEC_PER_SEC;
@@ -2155,8 +2158,20 @@ int pw_filter_defer(struct pw_filter *filter)
 		return res;
 	c->pending = true;
 	c->waiting = true;
-	pw_impl_node_defer_completion(filter->node);
 	return 0;
+}
+
+SPA_EXPORT
+void pw_filter_cancel_defer(struct pw_filter *filter)
+{
+	struct filter *impl = SPA_CONTAINER_OF(filter, struct filter, this);
+	struct completion *c = &impl->completion;
+
+	if (c->processing && c->pending) {
+		pw_loop_update_timer(impl->data_loop, c->timer, NULL, NULL, false);
+		c->waiting = false;
+		c->pending = false;
+	}
 }
 
 SPA_EXPORT
@@ -2285,6 +2300,8 @@ static int impl_node_process(void *object)
 			c->processing = true;
 			call_process(impl);
 			c->processing = false;
+			if (c->pending)
+				pw_impl_node_defer_completion(impl->this.node);
 		}
 	} else {
 		call_process(impl);

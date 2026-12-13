@@ -540,7 +540,7 @@ do_node_unprepare(struct spa_loop *loop, bool async, uint32_t seq,
 		    SPA_ATOMIC_LOAD(t->activation->driver_id) == this->info.id &&
 		    SPA_ATOMIC_LOAD(t->activation->active_driver_id) == this->info.id)
 			SPA_ATOMIC_CAS(t->activation->publication_window,
-					PW_PUBLICATION_OPEN, PW_PUBLICATION_REQUESTED);
+					PW_PUBLICATION_OPEN, PW_PUBLICATION_STOPPED);
 		deactivate_target(this, t, trigger);
 	}
 

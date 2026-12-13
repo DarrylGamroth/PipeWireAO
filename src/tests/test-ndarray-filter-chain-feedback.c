@@ -261,6 +261,7 @@ static void test_feedback_error_publication(const char *plugin)
 	struct spa_buffer *process_inputs[2], *process_outputs[2];
 	struct pw_buffer *input_buffers[2] = { NULL }, *output_buffers[2] = { NULL };
 	struct impl impl = {
+		.completion_fd = -1,
 		.n_inputs = 2, .n_outputs = 2, .inputs = inputs, .outputs = outputs,
 		.process_inputs = process_inputs, .process_outputs = process_outputs,
 		.input_buffers = input_buffers, .output_buffers = output_buffers,

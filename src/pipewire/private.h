@@ -696,6 +696,7 @@ enum pw_publication_window {
 	PW_PUBLICATION_OPEN,
 	PW_PUBLICATION_HELD,
 	PW_PUBLICATION_CLOSING,
+	PW_PUBLICATION_STOPPED,
 };
 
 static inline bool pw_node_activation_close_window(struct pw_node_activation *a)
@@ -712,7 +713,8 @@ static inline void pw_node_activation_open_window(struct pw_node_activation *a)
 {
 	uint32_t window = SPA_ATOMIC_LOAD(a->publication_window);
 
-	if (window == PW_PUBLICATION_CLOSING || window == PW_PUBLICATION_REQUESTED)
+	if (window == PW_PUBLICATION_CLOSING || window == PW_PUBLICATION_REQUESTED ||
+	    window == PW_PUBLICATION_STOPPED)
 		SPA_ATOMIC_STORE(a->publication_window, PW_PUBLICATION_OPEN);
 }
 

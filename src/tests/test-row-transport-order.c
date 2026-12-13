@@ -128,13 +128,13 @@ static void test_first_cycle(bool rows)
 	spa_assert_se(activation.position.clock.cycle == 0);
 	spa_assert_se(peer.publication_window == PW_PUBLICATION_OPEN);
 	/* An aborted cycle must not reopen a stopped follower. */
-	peer.publication_window = PW_PUBLICATION_REQUESTED;
+	peer.publication_window = PW_PUBLICATION_STOPPED;
 	impl.publication_retry = &timer;
 	spa_assert_se(node_ready(driver, SPA_STATUS_HAVE_DATA) == 0);
 	spa_assert_se(impl.publication_pending && impl.publication_status == SPA_STATUS_HAVE_DATA);
 	retry_publication(&impl, 1);
 	spa_assert_se(impl.publication_pending && activation.position.clock.cycle == 0);
-	spa_assert_se(peer.publication_window == PW_PUBLICATION_REQUESTED);
+	spa_assert_se(peer.publication_window == PW_PUBLICATION_STOPPED);
 	spa_list_remove(&departing.link);
 	retry_publication(&impl, 1);
 	spa_assert_se(!impl.publication_pending);
@@ -336,7 +336,7 @@ static void test_retry_unprepare(void)
 	spa_assert_se(do_node_unprepare(NULL, false, 0, NULL, 0, driver) == 0);
 	spa_assert_se(!impl.publication_pending && !impl.publication_retry);
 	spa_assert_se(staged.rt.io.status == SPA_STATUS_NEED_DATA && staged.rt.io.buffer_id == 7);
-	spa_assert_se(follower.publication_window == PW_PUBLICATION_REQUESTED);
+	spa_assert_se(follower.publication_window == PW_PUBLICATION_STOPPED);
 	spa_assert_se(claimed.publication_window == PW_PUBLICATION_HELD);
 	spa_list_remove(&owner.link);
 	spa_list_remove(&staged.rt.node_link);

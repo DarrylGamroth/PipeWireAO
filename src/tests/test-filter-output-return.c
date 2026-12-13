@@ -97,6 +97,83 @@ static void test_timeout(void)
 	spa_assert(finished == 1 && !c->waiting && c->pending);
 }
 
+static int arm_timer(void *data SPA_UNUSED, struct spa_source *source SPA_UNUSED,
+		struct timespec *value, struct timespec *interval SPA_UNUSED, bool absolute)
+{
+	spa_assert((value != NULL) == absolute);
+	return value && value->tv_sec == 0 ? -EIO : 0;
+}
+
+static void drained_result(void *data, bool current)
+{
+	unsigned *calls = data;
+	spa_assert(!current);
+	(*calls)++;
+}
+
+static void test_reservation(void)
+{
+	static const struct spa_loop_utils_methods methods = {
+		SPA_VERSION_LOOP_UTILS_METHODS, .update_timer = arm_timer,
+	};
+	struct spa_loop_utils utils = {
+		.iface = SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_LoopUtils,
+				SPA_VERSION_LOOP_UTILS, &methods, NULL),
+	};
+	struct pw_loop loop = { .utils = &utils };
+	struct spa_source timer = { 0 }, io = { 0 };
+	struct filter filter = { .data_loop = &loop };
+	struct pw_impl_node node = { 0 };
+	struct pw_node_activation follower = { .publication_window = PW_PUBLICATION_OPEN };
+	struct completion *c = &filter.completion;
+
+	unsigned calls = 0;
+	int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+
+	spa_assert(fd >= 0);
+	waiting = false;
+	filter.this.node = &node;
+	c->ready = drained_result;
+	c->data = &calls;
+	node.rt.target.activation = &follower;
+	c->timer = &timer;
+	c->io = &io;
+	c->processing = true;
+	c->deadline = 1;
+	spa_assert_se(pw_filter_defer(&filter.this) == -EIO);
+	spa_assert(!c->pending && !c->waiting);
+	c->deadline = completion_now() + SPA_NSEC_PER_SEC;
+	spa_assert_se(pw_filter_defer(&filter.this) == 0);
+	spa_assert(c->pending && c->waiting);
+	/* Submission can still fail synchronously in the process callback. */
+	spa_assert(!waiting);
+	pw_filter_cancel_defer(&filter.this);
+	spa_assert(!c->pending && !c->waiting);
+
+	/* The driver can stop either before reservation or after the
+	 * worker starts. Both orderings must consume the notification. */
+	for (int i = 0; i < 2; i++) {
+		follower.publication_window = i == 0 ? PW_PUBLICATION_OPEN : PW_PUBLICATION_STOPPED;
+		c->processing = true;
+		spa_assert_se(pw_filter_defer(&filter.this) == 0);
+		follower.publication_window = PW_PUBLICATION_STOPPED;
+		c->processing = false;
+		pw_impl_node_defer_completion(&node);
+		spa_assert_se(eventfd_write(fd, 1) == 0);
+		completion_ready(&filter, fd, SPA_IO_IN);
+		completion_ready(&filter, fd, SPA_IO_IN);
+		spa_assert(!c->pending && !c->waiting);
+		spa_assert(calls == (unsigned)i + 1);
+	}
+	c->processing = true;
+	follower.publication_window = PW_PUBLICATION_REQUESTED;
+	spa_assert_se(pw_filter_defer(&filter.this) == -ENOTSUP);
+	pw_node_activation_open_window(&follower);
+	spa_assert_se(pw_filter_defer(&filter.this) == 0);
+	pw_filter_cancel_defer(&filter.this);
+	close(fd);
+}
+
 struct retry_capture {
 	uint32_t requests;
 };
@@ -125,6 +202,7 @@ int main(int argc, char *argv[])
 
 	pw_init(&argc, &argv);
 	test_timeout();
+	test_reservation();
 	spa_hook_list_init(&filter.hooks);
 	spa_hook_list_append(&filter.hooks, &listener, &events, &capture);
 	pw_map_init(&filter.ports[SPA_DIRECTION_OUTPUT], 1, 1);

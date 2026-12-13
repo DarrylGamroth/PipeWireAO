@@ -372,6 +372,8 @@ int pw_filter_enable_completion(struct pw_filter *filter, uint64_t timeout_ns,
 		uint64_t margin_ns, void (*ready)(void *, bool), void *data);
 /** Data-loop only. Defer during process, check again immediately before commit. */
 int pw_filter_defer(struct pw_filter *filter);
+/** Undo a reservation in the same process callback if no worker was submitted. */
+void pw_filter_cancel_defer(struct pw_filter *filter);
 bool pw_filter_completion_pending(struct pw_filter *filter);
 bool pw_filter_can_publish(struct pw_filter *filter);
 
