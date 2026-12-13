@@ -49,9 +49,23 @@ static int signal_event(void *object SPA_UNUSED,
 	return 0;
 }
 
+static int update_timer(void *object SPA_UNUSED, struct spa_source *source,
+		struct timespec *value, struct timespec *interval, bool absolute)
+{
+	spa_assert(source && value && value->tv_nsec > 0 && !interval && !absolute);
+	return 0;
+}
+
+static void destroy_timer(void *object SPA_UNUSED, struct spa_source *source)
+{
+	spa_assert(source != NULL);
+}
+
 static const struct spa_loop_utils_methods loop_methods = {
 	SPA_VERSION_LOOP_UTILS_METHODS,
 	.signal_event = signal_event,
+	.update_timer = update_timer,
+	.destroy_source = destroy_timer,
 };
 
 static int test_clock_gettime(void *object SPA_UNUSED,
@@ -72,11 +86,17 @@ static int test_trigger(struct pw_node_target *target SPA_UNUSED,
 	return 0;
 }
 
-static void test_first_cycle(void)
+static void test_first_cycle(bool rows)
 {
 	struct impl impl = { 0 };
 	struct pw_impl_node *driver = &impl.this;
 	struct pw_node_activation activation = { 0 };
+	struct spa_loop_utils utils = {
+		.iface = SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_LoopUtils,
+				SPA_VERSION_LOOP_UTILS, &loop_methods, NULL),
+	};
+	struct pw_loop loop = { .utils = &utils };
+	struct spa_source timer = { 0 };
 	struct pw_node_activation committing = { .publication_window = PW_PUBLICATION_HELD };
 	struct pw_node_activation peer = { .publication_window = PW_PUBLICATION_OPEN };
 	struct pw_node_target departing = { .id = 3, .activation = &committing, .trigger = test_trigger };
@@ -88,7 +108,7 @@ static void test_first_cycle(void)
 	};
 
 	driver->driver_node = driver;
-	driver->row_transport = true;
+	driver->row_transport = rows;
 	driver->rt.prepared = true;
 	driver->rt.target.activation = &activation;
 	driver->rt.target.system = &system;
@@ -102,13 +122,25 @@ static void test_first_cycle(void)
 	 * must not leave a claim in the surviving driver. */
 	spa_list_append(&driver->rt.target_list, &remaining.link);
 	spa_list_append(&driver->rt.target_list, &departing.link);
-	spa_assert_se(node_ready(driver, SPA_STATUS_HAVE_DATA) == -EBUSY);
+	driver->data_loop = &loop;
+	if (!rows)
+		spa_assert_se(node_ready(driver, SPA_STATUS_HAVE_DATA) == -EBUSY);
 	spa_assert_se(activation.position.clock.cycle == 0);
 	spa_assert_se(peer.publication_window == PW_PUBLICATION_OPEN);
-	spa_list_remove(&departing.link);
+	/* An aborted cycle must not reopen a stopped follower. */
+	peer.publication_window = PW_PUBLICATION_REQUESTED;
+	impl.publication_retry = &timer;
 	spa_assert_se(node_ready(driver, SPA_STATUS_HAVE_DATA) == 0);
+	spa_assert_se(impl.publication_pending && impl.publication_status == SPA_STATUS_HAVE_DATA);
+	retry_publication(&impl, 1);
+	spa_assert_se(impl.publication_pending && activation.position.clock.cycle == 0);
+	spa_assert_se(peer.publication_window == PW_PUBLICATION_REQUESTED);
+	spa_list_remove(&departing.link);
+	retry_publication(&impl, 1);
+	spa_assert_se(!impl.publication_pending);
+	retry_publication(&impl, 1);
 	spa_assert_se(peer.publication_window == PW_PUBLICATION_OPEN);
-	spa_assert_se(driver->row_cycle_inflight);
+	spa_assert_se(driver->row_cycle_inflight == rows);
 	spa_assert_se(activation.position.clock.cycle == 1);
 }
 
@@ -262,6 +294,17 @@ static void test_retry_unprepare(void)
 	struct impl impl = { 0 };
 	struct pw_impl_node *driver = &impl.this;
 	struct pw_node_activation activation = { 0 };
+	struct pw_impl_port staged = { 0 };
+	struct pw_node_activation follower = { .publication_window = PW_PUBLICATION_OPEN };
+	struct pw_node_target peer = { .activation = &follower };
+	struct pw_node_activation claimed = { .publication_window = PW_PUBLICATION_HELD };
+	struct pw_node_target owner = { .activation = &claimed };
+	struct spa_loop_utils utils = {
+		.iface = SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_LoopUtils,
+				SPA_VERSION_LOOP_UTILS, &loop_methods, NULL),
+	};
+	struct pw_loop loop = { .utils = &utils };
+	struct spa_source timer = { 0 };
 	uint32_t before = retry_commands;
 
 	driver->driver_node = driver;
@@ -279,7 +322,25 @@ static void test_retry_unprepare(void)
 	spa_list_init(&driver->rt.output_mix);
 	spa_list_init(&driver->rt.target_list);
 
+	/* Stop before the tee runs. Recycle the staged loan on restart
+	 * without advertising that frame or letting a follower commit. */
+	driver->data_loop = &loop;
+	spa_list_append(&driver->rt.output_mix, &staged.rt.node_link);
+	spa_list_append(&driver->rt.target_list, &peer.link);
+	spa_list_append(&driver->rt.target_list, &owner.link);
+	staged.rt.io.status = SPA_STATUS_HAVE_DATA;
+	staged.rt.io.buffer_id = 7;
+	impl.publication_retry = &timer;
+	impl.publication_pending = true;
+	impl.publication_status = SPA_STATUS_HAVE_DATA;
 	spa_assert_se(do_node_unprepare(NULL, false, 0, NULL, 0, driver) == 0);
+	spa_assert_se(!impl.publication_pending && !impl.publication_retry);
+	spa_assert_se(staged.rt.io.status == SPA_STATUS_NEED_DATA && staged.rt.io.buffer_id == 7);
+	spa_assert_se(follower.publication_window == PW_PUBLICATION_REQUESTED);
+	spa_assert_se(claimed.publication_window == PW_PUBLICATION_HELD);
+	spa_list_remove(&owner.link);
+	spa_list_remove(&staged.rt.node_link);
+	spa_list_remove(&peer.link);
 	spa_assert_se(!driver->rt.prepared);
 	spa_assert_se(!driver->row_cycle_inflight);
 	spa_assert_se(!driver->rt.reliable_retry_dispatched);
@@ -502,7 +563,8 @@ int main(int argc, char *argv[])
 	pthread_t thread;
 
 	pw_init(&argc, &argv);
-	test_first_cycle();
+	test_first_cycle(false);
+	test_first_cycle(true);
 	test_borrowed_cycle();
 	test_retained_row_retry();
 	test_ready_before_async_completion();

@@ -64,6 +64,7 @@ static void test_timeout(void)
 	pw_impl_node_defer_completion(NULL);
 	spa_assert(!pw_filter_can_publish(&filter.this));
 	follower.publication_window = PW_PUBLICATION_REQUESTED;
+	spa_assert(!completion_eligible(&filter.this));
 	spa_assert(!pw_filter_can_publish(&filter.this));
 	pw_node_activation_open_window(&follower);
 	follower.active_driver_id++;
