@@ -1471,8 +1471,10 @@ static void stream_process(void *data)
 						p, avail);
 					empty = false;
 				}
-				index += size;
+				if (-avail < INT32_MAX - (int32_t)size)
+					index += size;
 				pd.read_inc = size;
+
 				spa_ringbuffer_read_update(&stream->ring, index);
 
 				pd.playing_for = size;
@@ -1519,10 +1521,13 @@ static void stream_process(void *data)
 		size = SPA_MIN(d->chunk->size, d->maxsize - offs);
 
 		if (SPA_UNLIKELY(filled < 0)) {
+			int suppressed;
 			/* underrun, can't really happen because we never read more
 			 * than what's available on the other side  */
-			pw_log_warn("%p: [%s] underrun write:%u filled:%d",
-					stream, client->name, index, filled);
+			if ((suppressed = spa_ratelimit_test(&impl->rate_limit, stream->timestamp)) >= 0) {
+				pw_log_warn("%p: [%s] underrun write:%u filled:%d",
+						stream, client->name, index, filled);
+			}
 		} else if (SPA_UNLIKELY((uint32_t)filled + size > stream->attr.maxlength)) {
 			/* overrun, can happen when the other side is not
 			 * reading fast enough. We still write our data into the
@@ -1538,7 +1543,8 @@ static void stream_process(void *data)
 				SPA_PTROFF(p, offs, void),
 				SPA_MIN(size, stream->bufsize));
 
-		index += size;
+		if (filled < INT32_MAX - (int32_t)size)
+			index += size;
 		pd.write_inc = size;
 		spa_ringbuffer_write_update(&stream->ring, index);
 	}
@@ -2753,6 +2759,9 @@ static int set_node_volume_mute(struct pw_manager_object *o,
 
 	spa_pod_builder_push_object(&b, &f[0],
 			SPA_TYPE_OBJECT_Props,  SPA_PARAM_Props);
+	if (o->u.stream.group[0])
+		spa_pod_builder_add(&b,
+				SPA_PROP_group, SPA_POD_String(o->u.stream.group), 0);
 	if (vol)
 		spa_pod_builder_add(&b,
 				volprop, SPA_POD_Array(sizeof(float),
@@ -2764,8 +2773,7 @@ static int set_node_volume_mute(struct pw_manager_object *o,
 				muteprop, SPA_POD_Bool(*mute), 0);
 	param = spa_pod_builder_pop(&b, &f[0]);
 
-	pw_node_set_param((struct pw_node*)proxy,
-		SPA_PARAM_Props, 0, param);
+	pw_node_set_param((struct pw_node*)proxy, SPA_PARAM_Props, 0, param);
 	return 0;
 }
 
@@ -3756,7 +3764,6 @@ static int fill_sink_info(struct client *client, struct message *m,
 				volume_valid(&dev_info.volume_info.volume));
 		return -ENOENT;
 	}
-
 
 	if (dev_info.card_id != SPA_ID_INVALID) {
 		struct selector sel = { .id = dev_info.card_id, .type = pw_manager_object_is_card, };
@@ -4903,15 +4910,31 @@ static int do_move_stream(struct client *client, uint32_t command, uint32_t tag,
 		target_serial = dev->serial;
 	}
 
-	if ((res = pw_manager_set_metadata(manager, client->metadata_default,
-			o->id,
-			METADATA_TARGET_NODE,
-			SPA_TYPE_INFO_BASE"Id", "%d", target_id)) < 0)
-		return res;
+	if (o->u.stream.group[0]) {
+		char key[512];
+		struct spa_json_builder b;
+		spa_autofree char *ptr = NULL;
+		size_t size;
 
+		snprintf(key, sizeof(key), "target.stream.%s", &o->u.stream.group[13]);
+
+		if ((res = spa_json_builder_memstream(&b, &ptr, &size, 0)) < 0)
+			return res;
+		spa_json_builder_array_push(&b, "{");
+		spa_json_builder_object_stringf(&b, METADATA_TARGET_OBJECT, "%"PRIi64, target_serial);
+		if (dev->u.stream.group[0])
+			spa_json_builder_object_string(&b, METADATA_TARGET_STREAM, &dev->u.stream.group[13]);
+		spa_json_builder_pop(&b, "}");
+		if ((res = spa_json_builder_close(&b)) < 0)
+			return res;
+
+		if ((res = pw_manager_set_metadata(manager, client->metadata_default,
+				o->id, key,
+				SPA_TYPE_INFO_BASE"String:JSON", "%s", ptr)) < 0)
+			return res;
+	}
 	if ((res = pw_manager_set_metadata(manager, client->metadata_default,
-			o->id,
-			METADATA_TARGET_OBJECT,
+			o->id, METADATA_TARGET_OBJECT,
 			SPA_TYPE_INFO_BASE"Id", "%"PRIi64, target_serial)) < 0)
 		return res;
 

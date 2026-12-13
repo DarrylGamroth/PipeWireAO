@@ -45,7 +45,8 @@ static const struct spa_node_events events = {
 int main(int argc, char *argv[])
 {
 	struct filter filter = { 0 };
-	struct port output = { 0 };
+	struct stream output = { .direction = SPA_DIRECTION_OUTPUT };
+	struct port port = { .stream = &output, .direction = SPA_DIRECTION_OUTPUT };
 	struct spa_hook listener = { 0 };
 	struct retry_capture capture = { 0 };
 	uint32_t index;
@@ -55,14 +56,15 @@ int main(int argc, char *argv[])
 	spa_hook_list_append(&filter.hooks, &listener, &events, &capture);
 	pw_map_init(&filter.ports[SPA_DIRECTION_OUTPUT], 1, 1);
 	spa_assert_se(pw_map_insert_new(&filter.ports[SPA_DIRECTION_OUTPUT],
-			&output) == 0);
+			&port) == 0);
 	output.n_buffers = 1;
 	output.buffers[0].id = 0;
 	filter.flags = PW_FILTER_FLAG_OUTPUT_RETURN_RETRY;
 	spa_assert_se(impl_port_reuse_buffer(&filter, 0, 0) == 0);
-	spa_ringbuffer_get_write_index(&output.queued.ring, &index);
+	spa_ringbuffer_get_write_index(&output.dequeued.ring, &index);
 	spa_assert_se(index == 1);
 	spa_assert_se(capture.requests == 1);
+	spa_assert_se(pop_queue(&output, &output.dequeued) == &output.buffers[0]);
 	filter.flags = 0;
 	spa_assert_se(impl_port_reuse_buffer(&filter, 0, 0) == 0);
 	spa_assert_se(capture.requests == 1);

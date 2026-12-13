@@ -35,6 +35,8 @@
 #include "alsa-util.h"
 #include "alsa-ucm.h"
 
+#include <spa/param/audio/iec958-types.h>
+
 #define PA_UCM_PRE_TAG_OUTPUT                       "[Out] "
 #define PA_UCM_PRE_TAG_INPUT                        "[In] "
 
@@ -92,6 +94,7 @@ static struct ucm_type types[] = {
 
 static struct ucm_items item[] = {
     {"PlaybackPCM", PA_ALSA_PROP_UCM_SINK},
+    {"PlaybackEncodedPCM", PA_ALSA_PROP_UCM_ENCODED_SINK},
     {"CapturePCM", PA_ALSA_PROP_UCM_SOURCE},
     {"PlaybackCTL", PA_ALSA_PROP_UCM_PLAYBACK_CTL_DEVICE},
     {"PlaybackVolume", PA_ALSA_PROP_UCM_PLAYBACK_VOLUME},
@@ -708,6 +711,7 @@ static int ucm_get_devices(pa_alsa_ucm_verb *verb, snd_use_case_mgr_t *uc_mgr) {
         d->ucm_ports = pa_dynarray_new(NULL);
         d->hw_mute_jacks = pa_dynarray_new(NULL);
         d->available = PA_AVAILABLE_UNKNOWN;
+        d->eld_device = -1;
 
         d->playback_volumes = pa_hashmap_new_full(pa_idxset_string_hash_func, pa_idxset_string_compare_func, pa_xfree,
                                                   (pa_free_cb_t) ucm_volume_free);
@@ -1390,11 +1394,88 @@ static unsigned devset_capture_priority(pa_idxset *devices, bool invert) {
     return (unsigned) priority;
 }
 
+static const struct {
+    unsigned channels;
+    const char *name;
+    const char *description;
+} eld_layouts[] = {
+    { 6, "surround51", "Surround 5.1" },
+    { 8, "surround71", "Surround 7.1" },
+};
+
 static void ucm_add_port_props(
        pa_device_port *port,
        bool is_sink)
 {
     proplist_set_icon_name(port->proplist, port->type, is_sink);
+}
+
+static pa_device_port *ucm_get_port(
+        pa_alsa_ucm_mapping_context *context,
+        bool is_sink,
+        pa_hashmap *ports,
+        pa_core *core,
+        const char *name,
+        const char *desc,
+        pa_alsa_jack *jack) {
+
+    pa_device_port *port;
+    pa_alsa_ucm_port_data *data;
+
+    port = pa_hashmap_get(ports, name);
+    if (!port) {
+        pa_device_port_new_data port_data;
+
+        pa_device_port_new_data_init(&port_data);
+        pa_device_port_new_data_set_name(&port_data, name);
+        pa_device_port_new_data_set_description(&port_data, desc);
+        pa_device_port_new_data_set_type(&port_data, context->ucm_device->type);
+        pa_device_port_new_data_set_direction(&port_data, is_sink ? PA_DIRECTION_OUTPUT : PA_DIRECTION_INPUT);
+        if (jack)
+            pa_device_port_new_data_set_availability_group(&port_data, jack->name);
+
+        port = pa_device_port_new(core, &port_data, sizeof(pa_alsa_ucm_port_data));
+        pa_device_port_new_data_done(&port_data);
+
+        data = PA_DEVICE_PORT_DATA(port);
+        ucm_port_data_init(data, context->ucm, port, context->ucm_device);
+        port->impl_free = ucm_port_data_free;
+
+        pa_hashmap_put(ports, port->name, port);
+        pa_log_debug("Add port %s: %s", port->name, port->description);
+        ucm_add_port_props(port, is_sink);
+    }
+
+    return port;
+}
+
+static pa_alsa_ucm_port_data *ucm_add_variant_port(
+        pa_hashmap *hash,
+        pa_alsa_ucm_mapping_context *context,
+        bool is_sink,
+        pa_hashmap *ports,
+        pa_card_profile *cp,
+        pa_core *core,
+        const char *name,
+        const char *desc,
+        pa_alsa_ucm_port_data *data,
+        pa_alsa_jack *jack) {
+
+    const char *verb_name;
+    void *state;
+    pa_alsa_path *path;
+    pa_device_port *port = ucm_get_port(context, is_sink, ports, core, name, desc, jack);
+    pa_alsa_ucm_port_data *variant_data = PA_DEVICE_PORT_DATA(port);
+
+    PA_HASHMAP_FOREACH_KV(verb_name, path, data->paths, state)
+        if (!pa_hashmap_get(variant_data->paths, verb_name))
+            pa_hashmap_put(variant_data->paths, pa_xstrdup(verb_name), path);
+
+    if (cp)
+        pa_hashmap_put(port->profiles, cp->name, cp);
+    if (hash)
+        pa_hashmap_put(hash, port->name, port);
+    return variant_data;
 }
 
 void pa_alsa_ucm_add_port(
@@ -1418,6 +1499,8 @@ void pa_alsa_ucm_add_port(
     pa_alsa_jack *jack;
     pa_device_port_type_t type;
     void *state;
+    bool has_layouts;
+    unsigned i;
 
     dev = context->ucm_device;
     if (!dev)
@@ -1425,34 +1508,15 @@ void pa_alsa_ucm_add_port(
 
     dev_name = pa_proplist_gets(dev->proplist, PA_ALSA_PROP_UCM_NAME);
     name = pa_sprintf_malloc("%s%s", is_sink ? PA_UCM_PRE_TAG_OUTPUT : PA_UCM_PRE_TAG_INPUT, dev_name);
-    desc = pa_xstrdup(pa_proplist_gets(dev->proplist, PA_ALSA_PROP_UCM_DESCRIPTION));
     priority = is_sink ? dev->playback_priority : dev->capture_priority;
     jack = ucm_get_jack(context->ucm, dev);
     type = dev->type;
 
-    port = pa_hashmap_get(ports, name);
-    if (!port) {
-        pa_device_port_new_data port_data;
-
-        pa_device_port_new_data_init(&port_data);
-        pa_device_port_new_data_set_name(&port_data, name);
-        pa_device_port_new_data_set_description(&port_data, desc);
-        pa_device_port_new_data_set_type(&port_data, type);
-        pa_device_port_new_data_set_direction(&port_data, is_sink ? PA_DIRECTION_OUTPUT : PA_DIRECTION_INPUT);
-        if (jack)
-            pa_device_port_new_data_set_availability_group(&port_data, jack->name);
-
-        port = pa_device_port_new(core, &port_data, sizeof(pa_alsa_ucm_port_data));
-        pa_device_port_new_data_done(&port_data);
-
-        data = PA_DEVICE_PORT_DATA(port);
-        ucm_port_data_init(data, context->ucm, port, dev);
-        port->impl_free = ucm_port_data_free;
-
-        pa_hashmap_put(ports, port->name, port);
-        pa_log_debug("Add port %s: %s", port->name, port->description);
-        ucm_add_port_props(port, is_sink);
-    }
+    has_layouts = is_sink && type == PA_DEVICE_PORT_TYPE_HDMI &&
+        spa_atob(pa_proplist_gets(dev->proplist, PA_ALSA_PROP_UCM_ELD_CHANNELS));
+    desc = pa_xstrdup(has_layouts ? "Stereo" :
+            pa_proplist_gets(dev->proplist, PA_ALSA_PROP_UCM_DESCRIPTION));
+    port = ucm_get_port(context, is_sink, ports, core, name, desc, jack);
 
     data = PA_DEVICE_PORT_DATA(port);
     PA_HASHMAP_FOREACH_KV(verb_name, vol, is_sink ? dev->playback_volumes : dev->capture_volumes, state) {
@@ -1487,6 +1551,30 @@ void pa_alsa_ucm_add_port(
     }
 
     port->priority = priority;
+
+    for (i = 0; has_layouts && i < PA_ELEMENTSOF(eld_layouts); i++) {
+        char *layout_name = pa_sprintf_malloc("%s:%s", name, eld_layouts[i].name);
+        pa_alsa_ucm_port_data *layout_data = ucm_add_variant_port(hash, context, is_sink, ports, cp,
+                core, layout_name, eld_layouts[i].description, data, jack);
+
+        layout_data->layout_channels = eld_layouts[i].channels;
+        layout_data->core_port->priority = priority - i - 1;
+        pa_xfree(layout_name);
+    }
+    for (i = 0; has_layouts && context->ucm->enable_encoders &&
+            i < PA_ELEMENTSOF(encoder_codecs); i++) {
+        const struct acp_encoder *encoder = &encoder_codecs[i];
+        char *encoder_name = pa_sprintf_malloc("%s:%s-encoder%s", name, encoder->name,
+                encoder->channels == 2 ? "-stereo" : "");
+        pa_alsa_ucm_port_data *encoder_data = ucm_add_variant_port(hash, context, is_sink, ports, cp,
+                core, encoder_name, _(encoder->description), data, jack);
+
+        encoder_data->core_port->priority = priority - PA_ELEMENTSOF(eld_layouts) - i - 1;
+        encoder_data->encoder = encoder;
+        pa_xfree(encoder_name);
+    }
+    if (has_layouts)
+        pa_alsa_ucm_device_update_ports(dev);
 
     pa_xfree(name);
     pa_xfree(desc);
@@ -2840,10 +2928,46 @@ static void device_add_hw_mute_jack(pa_alsa_ucm_device *device, pa_alsa_jack *ja
     pa_alsa_ucm_device_update_available(device);
 }
 
-static void device_set_available(pa_alsa_ucm_device *device, pa_available_t available) {
+/* Only allow layouts with at most as many channels as the ELD sets, which is the maximum, not the actual count,
+ * and encoders whose codec the ELD lists */
+static bool port_allowed(pa_alsa_ucm_port_data *port) {
+    const char *channels, *codecs;
+
+    if (port->encoder) {
+        const char *name = spa_type_audio_iec958_codec_to_short_name(port->encoder->iec958_codec);
+        char codec[32];
+
+        codecs = pa_proplist_gets(port->core_port->proplist, ACP_KEY_IEC958_CODECS_DETECTED);
+        snprintf(codec, sizeof(codec), "\"%s\"", name);
+        return codecs != NULL && strstr(codecs, codec) != NULL;
+    }
+    if (port->layout_channels == 0)
+        return true;
+
+    channels = pa_proplist_gets(port->core_port->proplist, ACP_KEY_AUDIO_CHANNELS_DETECTED);
+    return channels != NULL && (unsigned) atoi(channels) >= port->layout_channels;
+}
+
+static pa_available_t port_available(pa_alsa_ucm_port_data *port) {
+    return port_allowed(port) ? port->device->available : PA_AVAILABLE_NO;
+}
+
+void pa_alsa_ucm_device_update_ports(pa_alsa_ucm_device *device) {
     pa_alsa_ucm_port_data *port;
     unsigned idx;
 
+    PA_DYNARRAY_FOREACH(port, device->ucm_ports, idx) {
+        if (port->layout_channels || port->encoder) {
+            if (port->hidden || !port_allowed(port))
+                port->core_port->port.flags |= ACP_PORT_HIDDEN;
+            else
+                port->core_port->port.flags &= ~ACP_PORT_HIDDEN;
+        }
+        pa_device_port_set_available(port->core_port, port_available(port));
+    }
+}
+
+static void device_set_available(pa_alsa_ucm_device *device, pa_available_t available) {
     pa_assert(device);
 
     if (available == device->available)
@@ -2851,8 +2975,7 @@ static void device_set_available(pa_alsa_ucm_device *device, pa_available_t avai
 
     device->available = available;
 
-    PA_DYNARRAY_FOREACH(port, device->ucm_ports, idx)
-        pa_device_port_set_available(port->core_port, port->device->available);
+    pa_alsa_ucm_device_update_ports(device);
 }
 
 void pa_alsa_ucm_device_update_available(pa_alsa_ucm_device *device) {

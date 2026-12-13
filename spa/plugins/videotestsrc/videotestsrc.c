@@ -80,7 +80,6 @@ struct impl {
 	struct spa_node node;
 
 	struct spa_log *log;
-	struct spa_loop *data_loop;
 	struct spa_loop_utils *loop_utils;
 
 	uint64_t info_all;
@@ -265,7 +264,6 @@ static int make_buffer(struct impl *this)
 	uint32_t n_bytes;
 
 	if (spa_list_is_empty(&port->empty)) {
-		set_timer(this, false);
 		spa_log_error(this->log, "%p: out of buffers", this);
 		return -EPIPE;
 	}
@@ -291,7 +289,6 @@ static int make_buffer(struct impl *this)
 
 	this->frame_count++;
 	this->elapsed_time = FRAMES_TO_TIME(port, this->frame_count);
-	set_timer(this, true);
 
 	io->buffer_id = b->id;
 	io->status = SPA_STATUS_HAVE_DATA;
@@ -299,15 +296,40 @@ static int make_buffer(struct impl *this)
 	return io->status;
 }
 
+static inline void reuse_buffer(struct impl *this, struct port *port, uint32_t id)
+{
+	struct buffer *b = &port->buffers[id];
+	spa_return_if_fail(b->outstanding);
+
+	spa_log_trace(this->log, "%p: reuse buffer %d", this, id);
+
+	b->outstanding = false;
+	spa_list_append(&port->empty, &b->link);
+}
+
 static void on_output(void* data, uint64_t expirations)
 {
 	struct impl *this = data;
-	int res;
+	struct port *port = &this->port;
+	struct spa_io_buffers *io = port->io;
+	int res = SPA_STATUS_OK;
+
+	if (!io || io->status == SPA_STATUS_HAVE_DATA)
+		goto out;
+
+	if (io->buffer_id < port->n_buffers) {
+		reuse_buffer(this, port, io->buffer_id);
+		io->buffer_id = SPA_ID_INVALID;
+	}
 
 	res = make_buffer(this);
 
 	if (res == SPA_STATUS_HAVE_DATA)
 		spa_node_call_ready(&this->callbacks, res);
+
+out:
+	if (res >= 0)
+		set_timer(this, true);
 }
 
 static int impl_node_send_command(void *object, const struct spa_command *command)
@@ -722,17 +744,6 @@ impl_node_port_set_io(void *object,
 	return 0;
 }
 
-static inline void reuse_buffer(struct impl *this, struct port *port, uint32_t id)
-{
-	struct buffer *b = &port->buffers[id];
-	spa_return_if_fail(b->outstanding);
-
-	spa_log_trace(this->log, "%p: reuse buffer %d", this, id);
-
-	b->outstanding = false;
-	spa_list_append(&port->empty, &b->link);
-}
-
 static int impl_node_port_reuse_buffer(void *object, uint32_t port_id, uint32_t buffer_id)
 {
 	struct impl *this = object;
@@ -806,13 +817,6 @@ static int impl_get_interface(struct spa_handle *handle, const char *type, void 
 	return 0;
 }
 
-static int do_remove_timer(struct spa_loop *loop, bool async, uint32_t seq, const void *data, size_t size, void *user_data)
-{
-	struct impl *this = user_data;
-	spa_loop_remove_source(this->data_loop, this->timer_source);
-	return 0;
-}
-
 static int impl_clear(struct spa_handle *handle)
 {
 	struct impl *this;
@@ -821,8 +825,6 @@ static int impl_clear(struct spa_handle *handle)
 
 	this = (struct impl *) handle;
 
-	if (this->data_loop)
-		spa_loop_locked(this->data_loop, do_remove_timer, 0, NULL, 0, this);
 	spa_loop_utils_destroy_source(this->loop_utils, this->timer_source);
 
 	return 0;
@@ -854,7 +856,6 @@ impl_init(const struct spa_handle_factory *factory,
 	this = (struct impl *) handle;
 
 	this->log = spa_support_find(support, n_support, SPA_TYPE_INTERFACE_Log);
-	this->data_loop = spa_support_find(support, n_support, SPA_TYPE_INTERFACE_DataLoop);
 	this->loop_utils = spa_support_find(support, n_support, SPA_TYPE_INTERFACE_LoopUtils);
 
 	spa_hook_list_init(&this->hooks);

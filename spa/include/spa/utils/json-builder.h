@@ -171,17 +171,15 @@ void spa_json_builder_add_simple(struct spa_json_builder *b, const char *key, in
 	if (type == 0) {
 		if (spa_json_is_container(val, val_len))
 			type = simple ? 'C' : 'S';
-		else if (val_len > 0 && (*val == '}'  || *val == ']'))
-			type = 'e';
 		else if (spa_json_is_null(val, val_len) ||
 			 spa_json_is_bool(val, val_len))
 			type = 'l';
-		else if (spa_json_is_string(val, val_len))
+		else if (spa_json_is_json_string(val, val_len) ||
+				(simple && (spa_json_is_simple_string(val, val_len))))
 			type = 's';
-		else if (spa_json_is_json_number(val, val_len))
-			type = 'd';
-		else if (simple && (spa_json_is_float(val, val_len) ||
-			 spa_json_is_int(val, val_len)))
+		else if (spa_json_is_json_number(val, val_len) ||
+				(simple && (spa_json_is_float(val, val_len) ||
+					    spa_json_is_int(val, val_len))))
 			type = 'd';
 		else
 			type = 'S';
@@ -196,8 +194,7 @@ void spa_json_builder_add_simple(struct spa_json_builder *b, const char *key, in
 	fprintf(b->f, "%s%s%*s", b->delim, b->count == 0 ? "" : indent ? "\n" : space ? " " : "",
 			indent ? b->level : 0, "");
 	if (key) {
-		bool key_raw = force_raw || (simple && spa_json_make_simple_string(&key, &key_len)) ||
-			spa_json_is_string(key, key_len);
+		bool key_raw = force_raw || (simple && spa_json_make_simple_string(&key, &key_len));
 		spa_json_builder_encode_string(b, key_raw,
 				b->color[1], key, key_len, b->color[0]);
 		fprintf(b->f, "%s%s", b->key_sep, space ? " " : "");

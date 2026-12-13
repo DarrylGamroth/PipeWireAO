@@ -565,10 +565,10 @@ static int idle_node(struct pw_impl_node *this)
 	if (this->pending_state == PW_NODE_STATE_IDLE)
 		return 0;
 
-	if (!this->pause_on_idle)
+	if (this->pause_on_idle)
+		node_deactivate(this);
+	else if (!this->remote)
 		return 0;
-
-	node_deactivate(this);
 
 	res = spa_node_send_command(this->node,
 				    &SPA_NODE_COMMAND_INIT(SPA_NODE_COMMAND_Pause));
@@ -2758,7 +2758,7 @@ again:
 	spa_list_for_each(t, &driver->rt.target_list, link) {
 		struct pw_node_activation *ta = t->activation;
 		pw_node_activation_state_reset(&ta->state[0]);
-		pw_log_debug("%p: reset state:%s-%d:%p pending:%d/%d",
+		pw_log_trace_fp("%p: reset state:%s-%d:%p pending:%d/%d",
 				driver, t->name, t->id, &ta->state[0], ta->state[0].pending, ta->state[0].required);
 	}
 

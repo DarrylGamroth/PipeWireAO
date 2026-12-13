@@ -41,6 +41,9 @@ typedef void snd_use_case_mgr_t;
 /** For devices: Playback device name e.g PlaybackPCM */
 #define PA_ALSA_PROP_UCM_SINK                       "alsa.ucm.sink"
 
+/** For devices: Encoded playback device name e.g PlaybackEncodedPCM */
+#define PA_ALSA_PROP_UCM_ENCODED_SINK               "alsa.ucm.encoded-sink"
+
 /** For devices: Capture device name e.g CapturePCM*/
 #define PA_ALSA_PROP_UCM_SOURCE                     "alsa.ucm.source"
 
@@ -238,6 +241,7 @@ struct pa_alsa_ucm_device {
 };
 
 void pa_alsa_ucm_device_update_available(pa_alsa_ucm_device *device);
+void pa_alsa_ucm_device_update_ports(pa_alsa_ucm_device *device);
 
 struct pa_alsa_ucm_modifier {
     PA_LLIST_FIELDS(pa_alsa_ucm_modifier);
@@ -275,6 +279,7 @@ struct pa_alsa_ucm_config {
     unsigned default_fragment_size_msec;
     unsigned default_n_fragments;
     bool split_enable;
+    bool enable_encoders;
 
     snd_use_case_mgr_t *ucm_mgr;
     pa_alsa_ucm_verb *active_verb;
@@ -311,7 +316,15 @@ struct pa_alsa_ucm_port_data {
     /* ELD info */
     char *eld_mixer_device_name;
     int eld_device; /* PCM device number */
+
+    unsigned layout_channels; /* 0 for the default port */
+    const struct acp_encoder *encoder; /* NULL unless an encoder port */
+    bool hidden; /* by api.acp.hidden-ports */
 };
+
+#define ACP_N_ENCODERS 4
+
+extern const struct acp_encoder encoder_codecs[ACP_N_ENCODERS];
 
 long pa_alsa_ucm_port_device_status(pa_alsa_ucm_port_data *data);
 

@@ -701,7 +701,7 @@ static bool collect_child(struct pwtest_test *t, pid_t pid)
 static pid_t start_pwdaemon(struct pwtest_test *t, int stderr_fd, int log_fd)
 {
 	static unsigned int count;
-	const char *daemon = BUILD_ROOT "/src/daemon/pipewire-uninstalled";
+	const char *daemon = BUILD_ROOT "/src/daemon/pipewire-ao-uninstalled";
 	pid_t pid;
 	char pw_remote[64];
 	int status;

@@ -102,7 +102,7 @@ static void release_card(struct card *c)
 	free(c);
 }
 
-#define CHECK(s,msg,...) if ((err = (s)) < 0) { spa_log_error(state->log, msg ": %s", ##__VA_ARGS__, snd_strerror(err)); return err; }
+#define CHECK(s,msg,...) if ((err = (s)) < 0) { spa_log_lev(state->log, err == -ENODEV ? SPA_LOG_LEVEL_DEBUG : SPA_LOG_LEVEL_ERROR, msg ": %s", ##__VA_ARGS__, snd_strerror(err)); return err; }
 
 static int write_bind_ctl_param(struct state *state, const char *name, const char *param) {
 	int err;
@@ -1293,6 +1293,9 @@ int spa_alsa_open(struct state *state, const char *params)
 	}
 
 	state->opened = true;
+	spa_scnprintf(state->open_params, sizeof(state->open_params), "%s",
+			params ? params : "");
+	state->alsa_disconnected = false;
 	state->sample_count = 0;
 
 	probe_pitch_ctl(state);
@@ -1339,8 +1342,8 @@ int spa_alsa_close(struct state *state)
 
 	spa_log_info(state->log, "%p: Device '%s' closing", state, state->name);
 	if ((err = snd_pcm_close(state->hndl)) < 0)
-		spa_log_warn(state->log, "%s: close failed: %s", state->name,
-				snd_strerror(err));
+		spa_log_lev(state->log, err == -ENODEV ? SPA_LOG_LEVEL_DEBUG : SPA_LOG_LEVEL_WARN,
+				"%s: close failed: %s", state->name, snd_strerror(err));
 
 	if (!state->disable_tsched)
 		spa_system_close(state->data_system, state->timerfd);
@@ -1352,6 +1355,7 @@ int spa_alsa_close(struct state *state)
 
 	state->have_format = false;
 	state->opened = false;
+	state->open_params[0] = '\0';
 	state->linked = false;
 
 	if (state->pitch_elem) {
@@ -1669,6 +1673,7 @@ skip_channels:
 
 		if (map->channels < min || map->channels > max) {
 			index = (*next)++;
+			index &= 0xffff;
 			goto skip_channels;
 		}
 
@@ -2004,7 +2009,6 @@ static int enum_iec958_formats(struct state *state, uint32_t index, uint32_t *ne
 	if ((res = add_rate(state, 1, 1, true, index & 0xffff, next, 0, params, b)) != 1)
 		return res;
 
-	(*next)++;
 	*result = spa_pod_builder_pop(b, &f[0]);
 	return 1;
 }
@@ -2103,7 +2107,8 @@ spa_alsa_enum_format(struct state *state, int seq, uint32_t start, uint32_t num,
 			state->have_format, state->started);
 
 	opened = state->opened;
-	if (!state->started && state->have_format)
+	if (!state->started && (state->have_format ||
+	    (state->opened && state->open_params[0] != '\0')))
 		spa_alsa_close(state);
 	if ((err = spa_alsa_open(state, NULL)) < 0)
 		return err;
@@ -2202,6 +2207,35 @@ static void recalc_headroom(struct state *state)
 	recalc_delay(state);
 }
 
+static inline bool is_passthrough_format(struct state *state)
+{
+	return state->have_format &&
+		state->current_format.media_subtype != SPA_MEDIA_SUBTYPE_raw;
+}
+
+static bool need_resample(struct state *state)
+{
+	if (is_passthrough_format(state))
+		return false;
+
+	return !state->pitch_elem &&
+		((state->rate != 0 && state->driver_rate.denom != 0 &&
+		 (uint32_t)state->rate != state->driver_rate.denom) || state->matching);
+}
+
+static void update_matching(struct state *state)
+{
+	state->matching = state->following;
+
+	if (is_passthrough_format(state))
+		state->matching = false;
+	else if (state->position != NULL &&
+	    spa_streq(state->position->clock.name, state->clock_name))
+		state->matching = false;
+
+	state->resample = need_resample(state);
+}
+
 int spa_alsa_set_format(struct state *state, struct spa_audio_info *fmt, uint32_t flags)
 {
 	unsigned int rrate, rchannels, val, rscale = 1, period_scale = 1;
@@ -2269,7 +2303,9 @@ int spa_alsa_set_format(struct state *state, struct spa_audio_info *fmt, uint32_
 		default:
 			return -ENOTSUP;
 		}
-		switch (rrate) {
+		/* 8-channel HBR carries 4 IEC 60958 frames per sample frame
+		 * (e.g. 4 * 192kHz = 768kHz). */
+		switch (rchannels == 8 && rrate <= 192000 ? rrate * 4 : rrate) {
 		case 22050: aes3 = IEC958_AES3_CON_FS_22050; break;
 		case 24000: aes3 = IEC958_AES3_CON_FS_24000; break;
 		case 32000: aes3 = IEC958_AES3_CON_FS_32000; break;
@@ -2284,7 +2320,8 @@ int spa_alsa_set_format(struct state *state, struct spa_audio_info *fmt, uint32_
 		}
 		spa_scnprintf(spdif_params, sizeof(spdif_params),
 				",AES0=0x%x,AES1=0x%x,AES2=0x%x,AES3=0x%x",
-				IEC958_AES0_CON_EMPHASIS_NONE | IEC958_AES0_NONAUDIO,
+				IEC958_AES0_CON_EMPHASIS_NONE | IEC958_AES0_NONAUDIO |
+				IEC958_AES0_CON_NOT_COPYRIGHT,
 				IEC958_AES1_CON_ORIGINAL | IEC958_AES1_CON_PCM_CODER,
 				0, aes3);
 		state->force_quantum = true;
@@ -2339,7 +2376,8 @@ int spa_alsa_set_format(struct state *state, struct spa_audio_info *fmt, uint32_
 		return -EINVAL;
 	}
 
-	if (!state->started && state->have_format)
+	if (!state->started && (state->have_format ||
+	    (state->opened && !spa_streq(state->open_params, spdif_params))))
 		spa_alsa_close(state);
 	if ((err = spa_alsa_open(state, spdif_params)) < 0)
 		return err;
@@ -2469,6 +2507,8 @@ int spa_alsa_set_format(struct state *state, struct spa_audio_info *fmt, uint32_
 	state->driver_rate.denom = 0;
 
 	state->have_format = true;
+	state->current_format = *fmt;
+	update_matching(state);
 	if (state->card && state->card->format_ref++ == 0)
 		state->card->rate = rrate;
 
@@ -2592,13 +2632,14 @@ int spa_alsa_set_format(struct state *state, struct spa_audio_info *fmt, uint32_
 
 	spa_log_info(state->log, "%s: format:%s access:%s-%s rate:%d channels:%d chmap:'%s' "
 			"buffer frames %lu, period frames %lu (min:%lu), periods %u, frame_size %zd "
-			"headroom %u start-delay:%u batch:%u tsched:%u resample:%u",
+			"headroom %u start-delay:%u batch:%u tsched:%u matching:%u resample:%u",
 			state->name, snd_pcm_format_name(state->format),
 			state->use_mmap ? "mmap" : "rw",
 			planar ? "planar" : "interleaved",
 			state->rate, state->channels, alsa_chmap_str, state->buffer_frames, state->period_frames,
 			state->period_size_min, periods, state->frame_size, state->headroom,
-			state->start_delay, state->is_batch, !state->disable_tsched, state->resample);
+			state->start_delay, state->is_batch, !state->disable_tsched, state->matching,
+			state->resample);
 
 	/* write the parameters to device */
 	CHECK(snd_pcm_hw_params(hndl, params), "set_hw_params");
@@ -2821,12 +2862,10 @@ static int do_prepare(struct state *state)
 
 static inline int do_drop(struct state *state)
 {
-	int res;
+	int err;
 	spa_log_debug(state->log, "%p: snd_pcm_drop linked:%u", state, state->linked);
-	if (!state->linked && (res = snd_pcm_drop(state->hndl)) < 0) {
-		spa_log_error(state->log, "%s: snd_pcm_drop: %s",
-				state->name, snd_strerror(res));
-		return res;
+	if (!state->linked) {
+		CHECK(snd_pcm_drop(state->hndl), "%s: snd_pcm_drop", state->name);
 	}
 	return 0;
 }
@@ -2862,14 +2901,32 @@ static inline int do_start(struct state *state)
 static inline int check_position_config(struct state *state, bool starting);
 static void update_sources(struct state *state, bool active);
 
+static int alsa_disconnected(struct state *state)
+{
+	if (!state->alsa_disconnected) {
+		spa_log_warn(state->log, "%s: device disconnected", state->name);
+		state->alsa_disconnected = true;
+		state->alsa_started = false;
+		update_sources(state, false);
+		set_timeout(state, 0);
+		spa_loop_invoke(state->main_loop, emit_node_error, 0, NULL, 0, false, state);
+	}
+	return -ENODEV;
+}
+
 static int alsa_recover(struct state *state)
 {
 	int res, st, retry = 0;
 	snd_pcm_status_t *status;
 	struct state *driver, *follower;
 
+	if (SPA_UNLIKELY(state->alsa_disconnected))
+		return -ENODEV;
+
 	snd_pcm_status_alloca(&status);
 	if (SPA_UNLIKELY((res = snd_pcm_status(state->hndl, status)) < 0)) {
+		if (res == -ENODEV)
+			return alsa_disconnected(state);
 		spa_log_error(state->log, "%s: snd_pcm_status error: %s",
 				state->name, snd_strerror(res));
 		goto recover;
@@ -2877,6 +2934,8 @@ static int alsa_recover(struct state *state)
 
 	st = snd_pcm_status_get_state(status);
 	switch (st) {
+	case SND_PCM_STATE_DISCONNECTED:
+		return alsa_disconnected(state);
 	case SND_PCM_STATE_XRUN:
 	{
 		struct timeval now, trigger, diff;
@@ -3200,27 +3259,15 @@ static int update_time(struct state *state, uint64_t current_time, snd_pcm_sfram
 	return 0;
 }
 
-static bool need_resample(struct state *state)
-{
-	return !state->pitch_elem &&
-		((state->rate != 0 && state->driver_rate.denom != 0 &&
-		 (uint32_t)state->rate != state->driver_rate.denom) || state->matching);
-}
-
 static int setup_matching(struct state *state)
 {
-	state->matching = state->following;
+	update_matching(state);
 
 	if (state->position == NULL)
 		return -ENOTSUP;
 
 	spa_log_debug(state->log, "driver clock:'%s' our clock:'%s'",
 			state->position->clock.name, state->clock_name);
-
-	if (spa_streq(state->position->clock.name, state->clock_name))
-		state->matching = false;
-
-	state->resample = need_resample(state);
 
 	check_position_config(state, false);
 
@@ -3293,11 +3340,15 @@ static int alsa_write_sync(struct state *state, uint64_t current_time)
 	snd_pcm_uframes_t avail, delay, target;
 	bool following = state->following;
 
+	if (SPA_UNLIKELY(state->alsa_disconnected))
+		return -ENODEV;
+
 	if (SPA_UNLIKELY((res = check_position_config(state, false)) < 0))
 		return res;
 
 	if (SPA_UNLIKELY((res = get_status(state, current_time, &avail, &delay, &target)) < 0)) {
-		spa_log_error(state->log, "get_status error: %s", spa_strerror(res));
+		spa_log_lev(state->log, res == -ENODEV ? SPA_LOG_LEVEL_DEBUG : SPA_LOG_LEVEL_ERROR,
+				"get_status error: %s", spa_strerror(res));
 		state->next_time += (uint64_t)(state->threshold * 1e9 / state->rate);
 		return res;
 	}
@@ -3317,7 +3368,7 @@ static int alsa_write_sync(struct state *state, uint64_t current_time)
 		if (SPA_UNLIKELY(state->alsa_sync)) {
 			enum spa_log_level lev;
 
-			if (!state->linked) {
+			if (!state->linked && !is_passthrough_format(state)) {
 				if (SPA_UNLIKELY(state->alsa_sync_warning))
 					lev = SPA_LOG_LEVEL_WARN;
 				else
@@ -3462,6 +3513,9 @@ again:
 
 int spa_alsa_write(struct state *state)
 {
+	if (SPA_UNLIKELY(state->alsa_disconnected))
+		return 0;
+
 	if (state->following && state->rt.driver == NULL) {
 		uint64_t current_time = state->position->clock.nsec;
 		alsa_write_sync(state, current_time);
@@ -3563,6 +3617,9 @@ static int alsa_read_sync(struct state *state, uint64_t current_time)
 	snd_pcm_uframes_t avail, delay, target, max_read;
 	bool following = state->following;
 
+	if (SPA_UNLIKELY(state->alsa_disconnected))
+		return -ENODEV;
+
 	if (SPA_UNLIKELY(!state->alsa_started))
 		return 0;
 
@@ -3570,7 +3627,8 @@ static int alsa_read_sync(struct state *state, uint64_t current_time)
 		return res;
 
 	if (SPA_UNLIKELY((res = get_status(state, current_time, &avail, &delay, &target)) < 0)) {
-		spa_log_error(state->log, "get_status error: %s", spa_strerror(res));
+		spa_log_lev(state->log, res == -ENODEV ? SPA_LOG_LEVEL_DEBUG : SPA_LOG_LEVEL_ERROR,
+				"get_status error: %s", spa_strerror(res));
 		state->next_time += (uint64_t)(state->threshold * 1e9 / state->rate);
 		return res;
 	}
@@ -3686,6 +3744,9 @@ static int alsa_read_frames(struct state *state)
 
 int spa_alsa_read(struct state *state)
 {
+	if (SPA_UNLIKELY(state->alsa_disconnected))
+		return 0;
+
 	if (state->following && state->rt.driver == NULL) {
 		uint64_t current_time = state->position->clock.nsec;
 		alsa_read_sync(state, current_time);
@@ -3804,6 +3865,9 @@ static inline int alsa_do_wakeup_work(struct state *state, uint64_t current_time
 	/* we can get -EAGAIN when we need to wait some more */
 	if (SPA_UNLIKELY(res == -EAGAIN))
 		return res;
+	/* the mmap areas of a disconnected device must not be accessed */
+	if (SPA_UNLIKELY(state->alsa_disconnected))
+		return -ENODEV;
 
 	spa_list_for_each(follower, &state->rt.followers, rt.driver_link) {
 		if (follower == state)
@@ -3896,6 +3960,10 @@ static void alsa_timer_wakeup_event(struct spa_source *source)
 	current_time = state->next_time;
 
 	alsa_do_wakeup_work(state, current_time);
+
+	/* the timer was stopped when the device was disconnected */
+	if (SPA_UNLIKELY(state->alsa_disconnected))
+		return;
 
 	if (state->next_time > current_time + SPA_NSEC_PER_SEC ||
 	    current_time > state->next_time + SPA_NSEC_PER_SEC) {
@@ -4017,11 +4085,7 @@ int spa_alsa_start(struct state *state)
 	else if (!state->opened)
 		return -EIO;
 
-	if ((err = spa_alsa_prepare(state)) < 0) {
-		spa_log_error(state->log, "%s: prepare failed: %s",
-				state->name, spa_strerror(err));
-		return err;
-	}
+	CHECK(spa_alsa_prepare(state), "%s: prepare failed", state->name);
 
 	if (!state->disable_tsched) {
 		/* Timer-based scheduling */

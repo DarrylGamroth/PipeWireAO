@@ -101,6 +101,7 @@ struct impl {
 	struct spa_source usb_source;
 	unsigned int use_acp:1;
 	unsigned int expose_busy:1;
+	unsigned int require_sound_initialized:1;
 	int use_ucm;
 };
 
@@ -172,7 +173,8 @@ static unsigned int get_card_nr(struct impl *this, struct udev_device *udev_devi
 	if ((str = udev_device_get_property_value(udev_device, "SOUND_CLASS")) && spa_streq(str, "modem"))
 		return SPA_ID_INVALID;
 
-	if (udev_device_get_property_value(udev_device, "SOUND_INITIALIZED") == NULL)
+	if (this->require_sound_initialized &&
+	    udev_device_get_property_value(udev_device, "SOUND_INITIALIZED") == NULL)
 		return SPA_ID_INVALID;
 
 	if ((str = udev_device_get_property_value(udev_device, "DEVPATH")) == NULL)
@@ -559,6 +561,45 @@ static int check_compress_offload_device_availability(struct impl *this, struct 
 	return 0;
 }
 
+/* GPUs have a display controller in the same PCI slot as their sound card */
+static bool is_gpu_card(struct impl *this, struct udev_device *udev_device)
+{
+	struct udev_device *pci;
+	const char *syspath, *sysname, *func;
+	char path[PATH_MAX];
+	int i, len;
+
+	pci = udev_device_get_parent(udev_device);
+	if (pci == NULL || !spa_streq(udev_device_get_subsystem(pci), "pci"))
+		return false;
+
+	syspath = udev_device_get_syspath(pci);
+	sysname = udev_device_get_sysname(pci);
+	if (syspath == NULL || sysname == NULL ||
+	    (func = strrchr(sysname, '.')) == NULL)
+		return false;
+
+	len = strlen(syspath) - strlen(func) + 1;
+	for (i = 0; i < 8; i++) {
+		struct udev_device *dev;
+		const char *class;
+		bool found;
+
+		spa_scnprintf(path, sizeof(path), "%.*s%d", len, syspath, i);
+
+		dev = udev_device_new_from_syspath(this->udev, path);
+		if (dev == NULL)
+			continue;
+
+		class = udev_device_get_sysattr_value(dev, "class");
+		found = class && spa_strstartswith(class, "0x03");
+		udev_device_unref(dev);
+		if (found)
+			return true;
+	}
+	return false;
+}
+
 static int emit_added_object_info(struct impl *this, struct card *card)
 {
 	char path[32];
@@ -708,6 +749,10 @@ static int emit_added_object_info(struct impl *this, struct card *card)
 		}
 		if ((str = udev_device_get_property_value(udev_device, "SOUND_FORM_FACTOR")) && *str) {
 			items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_DEVICE_FORM_FACTOR, str);
+		} else if (is_gpu_card(this, udev_device)) {
+			str = udev_device_get_sysattr_value(udev_device_get_parent(udev_device), "removable");
+			items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_DEVICE_FORM_FACTOR,
+					spa_streq(str, "removable") ? "external-gpu" : "gpu");
 		}
 		info.props = &SPA_DICT_INIT(items, n_items);
 
@@ -1269,6 +1314,7 @@ impl_init(const struct spa_handle_factory *factory,
 	this->main_loop = spa_support_find(support, n_support, SPA_TYPE_INTERFACE_Loop);
 	this->main_system = spa_support_find(support, n_support, SPA_TYPE_INTERFACE_System);
 	this->use_ucm = -1;
+	this->require_sound_initialized = true;
 
 	if (this->main_loop == NULL) {
 		spa_log_error(this->log, "a main-loop is needed");
@@ -1291,6 +1337,8 @@ impl_init(const struct spa_handle_factory *factory,
 	this->info.flags = 0;
 
 	if (info) {
+		if ((str = spa_dict_lookup(info, "alsa.udev.require-sound-initialized")) != NULL)
+			this->require_sound_initialized = spa_atob(str);
 		if ((str = spa_dict_lookup(info, "alsa.use-acp")) != NULL)
 			this->use_acp = spa_atob(str);
 		else if ((str = spa_dict_lookup(info, "alsa.udev.expose-busy")) != NULL)
