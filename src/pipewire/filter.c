@@ -3,6 +3,8 @@
 /* SPDX-License-Identifier: MIT */
 
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/eventfd.h>
 #include <stdio.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -225,6 +227,19 @@ struct filter {
 	unsigned int trigger:1;
 	int in_emit_param_changed;
 	int pending_drain;
+
+	struct completion {
+		struct spa_source *io, *timer;
+		struct pw_node_activation *claim;
+		int fd;
+		void (*ready)(void *, bool);
+		void *data;
+		uint64_t timeout, margin, deadline;
+		_Atomic uint32_t generation;
+		uint32_t submitted, driver_id;
+		_Atomic bool pending;
+		bool processing, waiting;
+	} completion;
 };
 
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
@@ -662,12 +677,17 @@ static int impl_send_command(void *object, const struct spa_command *command)
 	case SPA_NODE_COMMAND_Suspend:
 	case SPA_NODE_COMMAND_Flush:
 	case SPA_NODE_COMMAND_Pause:
+		if (impl->completion.ready)
+			atomic_fetch_add(&impl->completion.generation, 1);
 		if (filter->state == PW_FILTER_STATE_STREAMING && id != SPA_NODE_COMMAND_Flush) {
 			pw_log_debug("%p: pause", filter);
 			filter_set_state(filter, PW_FILTER_STATE_PAUSED, 0, NULL);
 		}
 		break;
 	case SPA_NODE_COMMAND_Start:
+		if (impl->completion.ready)
+			SPA_ATOMIC_CAS(filter->node->rt.target.activation->publication_window,
+				PW_PUBLICATION_NONE, PW_PUBLICATION_REQUESTED);
 		if (filter->state == PW_FILTER_STATE_PAUSED) {
 			pw_log_debug("%p: start", filter);
 			filter_set_state(filter, PW_FILTER_STATE_STREAMING, 0, NULL);
@@ -1166,52 +1186,17 @@ static void call_drained(struct filter *impl)
 	}
 }
 
-static int impl_node_process(void *object)
+static int flush_queued(struct filter *impl, bool drained, bool output_only)
 {
-	struct filter *impl = object;
 	struct port *p;
 	struct buffer *b;
-	bool drained = true;
-	int res = 0;
-
-	pw_log_trace_fp("%p: do process %p", impl, impl->this.node->rt.position);
-
-	/** first dequeue and recycle buffers */
-	spa_list_for_each(p, &impl->port_list, link) {
-		struct spa_io_buffers *io = p->io;
-
-		if (SPA_UNLIKELY(io == NULL ||
-		    io->buffer_id >= p->n_buffers))
-			continue;
-
-		if (p->direction == SPA_DIRECTION_INPUT) {
-			if (SPA_UNLIKELY(io->status != SPA_STATUS_HAVE_DATA))
-				continue;
-
-			/* push new buffer */
-			b = &p->buffers[io->buffer_id];
-			pw_log_trace_fp("%p: dequeue buffer %d", impl, b->id);
-			filter_trace_add(impl, 'I', p, b, io);
-			push_queue(p, &p->dequeued, b);
-			drained = false;
-		} else {
-			if (SPA_UNLIKELY(io->status == SPA_STATUS_HAVE_DATA))
-				continue;
-
-			/* recycle old buffer */
-			b = &p->buffers[io->buffer_id];
-			pw_log_trace_fp("%p: recycle buffer %d", impl, b->id);
-			push_queue(p, &p->dequeued, b);
-		}
-	}
-
-	call_process(impl);
+	int res = output_only ? SPA_STATUS_NEED_DATA : 0;
 
 	/** recycle/push queued buffers */
 	spa_list_for_each(p, &impl->port_list, link) {
 		struct spa_io_buffers *io = p->io;
 
-		if (SPA_UNLIKELY(io == NULL))
+		if (SPA_UNLIKELY(io == NULL || (output_only && p->direction == SPA_DIRECTION_INPUT)))
 			continue;
 
 		if (p->direction == SPA_DIRECTION_INPUT) {
@@ -1255,6 +1240,252 @@ static int impl_node_process(void *object)
 		call_drained(impl);
 
 	return res;
+}
+
+static uint64_t completion_now(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return SPA_TIMESPEC_TO_NSEC(&ts);
+}
+
+SPA_EXPORT
+bool pw_filter_completion_pending(struct pw_filter *filter)
+{
+	struct filter *impl = SPA_CONTAINER_OF(filter, struct filter, this);
+	return impl->completion.ready && atomic_load(&impl->completion.pending);
+}
+
+static bool same_driver(struct filter *impl)
+{
+	struct pw_node_activation *a = impl->this.node->rt.target.activation;
+
+	return impl->completion.driver_id == SPA_ATOMIC_LOAD(a->driver_id) &&
+		impl->completion.driver_id == SPA_ATOMIC_LOAD(a->active_driver_id);
+}
+
+static bool completion_eligible(struct pw_filter *filter)
+{
+	struct filter *impl = SPA_CONTAINER_OF(filter, struct filter, this);
+	struct completion *c = &impl->completion;
+
+	return c->waiting && c->submitted == atomic_load(&c->generation) &&
+		pw_impl_node_completion_current(filter->node) && same_driver(impl) &&
+		c->deadline > c->margin && completion_now() < c->deadline - c->margin;
+}
+
+static bool claim_completion(struct pw_filter *filter)
+{
+	struct filter *impl = SPA_CONTAINER_OF(filter, struct filter, this);
+	struct completion *c = &impl->completion;
+	struct pw_node_activation *a = filter->node->rt.target.activation;
+
+	if (c->claim)
+		return true;
+	if (!SPA_ATOMIC_CAS(a->publication_window, PW_PUBLICATION_OPEN, PW_PUBLICATION_HELD))
+		return false;
+	c->claim = a;
+	return true;
+}
+
+SPA_EXPORT
+bool pw_filter_can_publish(struct pw_filter *filter)
+{
+	struct filter *impl = SPA_CONTAINER_OF(filter, struct filter, this);
+
+	/* The driver may have superseded this cycle before our claim. */
+	return !impl->completion.claim && completion_eligible(filter) &&
+		claim_completion(filter) && completion_eligible(filter);
+}
+
+static void finish_completion(struct filter *impl, bool expired)
+{
+	struct completion *c = &impl->completion;
+
+	if (c->waiting && pw_impl_node_completion_current(impl->this.node) && same_driver(impl)) {
+		if (!claim_completion(&impl->this)) {
+			/* A concurrent reset may roll back if a different follower
+			 * is committing. Retry only the empty finish on our loop.
+			 * A new activation cancels this retry. */
+			struct timespec retry = { .tv_nsec = 10000 };
+			if (c->timer && pw_loop_update_timer(impl->data_loop, c->timer,
+					&retry, NULL, false) >= 0) {
+				c->deadline = 0;
+				return;
+			}
+		} else if (pw_impl_node_completion_current(impl->this.node) && same_driver(impl)) {
+			pw_impl_node_complete(impl->this.node,
+				expired ? SPA_STATUS_NEED_DATA : flush_queued(impl, false, true));
+		}
+	}
+	c->waiting = false;
+	if (c->claim) {
+		SPA_ATOMIC_STORE(c->claim->publication_window, PW_PUBLICATION_OPEN);
+		c->claim = NULL;
+	}
+}
+
+static void completion_timeout(void *data, uint64_t count SPA_UNUSED)
+{
+	struct filter *impl = data;
+	struct completion *c = &impl->completion;
+
+	if (c->waiting && completion_now() >= c->deadline) {
+		finish_completion(impl, true);
+	}
+}
+
+static void completion_ready(void *data, int fd, uint32_t mask SPA_UNUSED)
+{
+	struct filter *impl = data;
+	struct completion *c = &impl->completion;
+	uint64_t count;
+
+	if (eventfd_read(fd, &count) < 0 || !c->pending)
+		return;
+	pw_loop_update_timer(impl->data_loop, c->timer, NULL, NULL, false);
+	c->ready(c->data, completion_eligible(&impl->this));
+	finish_completion(impl, false);
+	c->pending = false;
+}
+
+SPA_EXPORT
+int pw_filter_defer(struct pw_filter *filter)
+{
+	struct filter *impl = SPA_CONTAINER_OF(filter, struct filter, this);
+	struct completion *c = &impl->completion;
+	struct timespec at;
+	int res;
+
+	if (!c->processing || c->pending || !c->timer || !c->io)
+		return -EINVAL;
+	if (SPA_ATOMIC_LOAD(filter->node->rt.target.activation->publication_window) <
+	    PW_PUBLICATION_OPEN)
+		return -ENOTSUP;
+	at.tv_sec = c->deadline / SPA_NSEC_PER_SEC;
+	at.tv_nsec = c->deadline % SPA_NSEC_PER_SEC;
+	if ((res = pw_loop_update_timer(impl->data_loop, c->timer, &at, NULL, true)) < 0)
+		return res;
+	c->pending = true;
+	c->waiting = true;
+	pw_impl_node_defer_completion(filter->node);
+	return 0;
+}
+
+SPA_EXPORT
+int pw_filter_enable_completion(struct pw_filter *filter, uint64_t timeout_ns,
+		uint64_t margin_ns, void (*ready)(void *, bool), void *data)
+{
+	struct filter *impl = SPA_CONTAINER_OF(filter, struct filter, this);
+	struct completion *c = &impl->completion;
+	int fd, copy;
+
+	if (!ready || filter->node || c->ready || margin_ns >= timeout_ns ||
+	    timeout_ns > INT64_MAX)
+		return -EINVAL;
+	if ((fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0)
+		return -errno;
+	if ((copy = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) {
+		int res = -errno;
+		close(fd);
+		return res;
+	}
+	c->fd = fd;
+	c->ready = ready;
+	c->data = data;
+	c->timeout = timeout_ns;
+	c->margin = margin_ns;
+	atomic_init(&c->generation, 0);
+	atomic_init(&c->pending, false);
+	return copy;
+}
+
+static int detach_completion(struct spa_loop *loop SPA_UNUSED, bool async SPA_UNUSED,
+		uint32_t seq SPA_UNUSED, const void *data SPA_UNUSED, size_t size SPA_UNUSED,
+		void *user_data)
+{
+	struct filter *impl = user_data;
+	struct completion *c = &impl->completion;
+
+	if (c->io)
+		pw_loop_destroy_source(impl->data_loop, c->io);
+	if (c->timer)
+		pw_loop_destroy_source(impl->data_loop, c->timer);
+	c->io = c->timer = NULL;
+	c->waiting = false;
+	return 0;
+}
+
+static void stop_completion(struct filter *impl)
+{
+	if (!impl->completion.ready || !impl->data_loop)
+		return;
+	atomic_fetch_add(&impl->completion.generation, 1);
+	if (pw_loop_invoke(impl->data_loop, detach_completion, 0, NULL, 0, true, impl) < 0)
+		pw_loop_locked(impl->data_loop, detach_completion, 0, NULL, 0, impl);
+}
+
+static int impl_node_process(void *object)
+{
+	struct filter *impl = object;
+	struct port *p;
+	struct buffer *b;
+	bool drained = true;
+	struct completion *c = &impl->completion;
+
+	pw_log_trace_fp("%p: do process %p", impl, impl->this.node->rt.position);
+
+	/** first dequeue and recycle buffers */
+	spa_list_for_each(p, &impl->port_list, link) {
+		struct spa_io_buffers *io = p->io;
+
+		if (SPA_UNLIKELY(io == NULL ||
+		    io->buffer_id >= p->n_buffers))
+			continue;
+
+		if (p->direction == SPA_DIRECTION_INPUT) {
+			if (SPA_UNLIKELY(io->status != SPA_STATUS_HAVE_DATA))
+				continue;
+
+			/* push new buffer */
+			b = &p->buffers[io->buffer_id];
+			pw_log_trace_fp("%p: dequeue buffer %d", impl, b->id);
+			filter_trace_add(impl, 'I', p, b, io);
+			push_queue(p, &p->dequeued, b);
+			drained = false;
+		} else {
+			if (SPA_UNLIKELY(io->status == SPA_STATUS_HAVE_DATA))
+				continue;
+
+			/* recycle old buffer */
+			b = &p->buffers[io->buffer_id];
+			pw_log_trace_fp("%p: recycle buffer %d", impl, b->id);
+			push_queue(p, &p->dequeued, b);
+		}
+	}
+
+	if (SPA_UNLIKELY(c->ready != NULL)) {
+		if (c->pending || !c->timer || !c->io) {
+			/* A new driver cycle has superseded this exposure. The
+			 * worker still owns its slot until the original wakeup. */
+			c->waiting = false;
+			spa_list_for_each(p, &impl->port_list, link)
+				if (p->direction == SPA_DIRECTION_INPUT)
+					while ((b = pop_queue(p, &p->dequeued)) != NULL)
+						push_queue(p, &p->queued, b);
+		} else {
+			c->waiting = false;
+			c->driver_id = SPA_ATOMIC_LOAD(impl->this.node->rt.target.activation->driver_id);
+			c->submitted = atomic_load(&c->generation);
+			c->deadline = completion_now() + c->timeout;
+			c->processing = true;
+			call_process(impl);
+			c->processing = false;
+		}
+	} else {
+		call_process(impl);
+	}
+	return flush_queued(impl, drained, false);
 }
 
 static const struct spa_node_methods impl_node = {
@@ -1528,6 +1759,7 @@ static int filter_disconnect(struct filter *impl)
 		return -EBUSY;
 
 	impl->disconnecting = true;
+	stop_completion(impl);
 	if (filter->node)
 		pw_impl_node_set_active(filter->node, false);
 
@@ -1565,6 +1797,8 @@ static void filter_free(struct pw_filter *filter)
 	struct filter *impl = SPA_CONTAINER_OF(filter, struct filter, this);
 
 	pw_log_debug("%p: free", filter);
+	if (impl->completion.ready)
+		close(impl->completion.fd);
 	filter_trace_dump(&impl->trace);
 	filter_trace_clear(&impl->trace);
 	clear_params(impl, NULL, SPA_ID_INVALID);
@@ -1594,6 +1828,7 @@ void pw_filter_destroy(struct pw_filter *filter)
 
 	pw_log_debug("%p: destroy", filter);
 
+	stop_completion(impl);
 	pw_filter_emit_destroy(filter);
 
 	if (!impl->disconnecting)
@@ -1726,6 +1961,7 @@ static void node_event_destroy(void *data)
 {
 	struct pw_filter *filter = data;
 	struct filter *impl = SPA_CONTAINER_OF(filter, struct filter, this);
+	stop_completion(impl);
 	spa_hook_remove(&filter->node_listener);
 	filter->node = NULL;
 	impl->data_loop = NULL;
@@ -1854,6 +2090,24 @@ pw_filter_connect(struct pw_filter *filter,
 	pw_impl_node_set_implementation(filter->node, &impl->impl_node);
 
 	impl->data_loop = filter->node->data_loop;
+	if (impl->completion.ready) {
+		struct completion *c = &impl->completion;
+		if ((filter->node->data_loop_impl &&
+		    pw_data_loop_is_polling(filter->node->data_loop_impl)) ||
+		    filter->node->async || filter->node->driver ||
+		    (flags & (PW_FILTER_FLAG_DRIVER | PW_FILTER_FLAG_ASYNC |
+		    PW_FILTER_FLAG_TRIGGER | PW_FILTER_FLAG_RT_PROCESS)) != PW_FILTER_FLAG_RT_PROCESS) {
+			res = -EINVAL;
+			goto error_node;
+		}
+		c->io = pw_loop_add_io(impl->data_loop, c->fd, SPA_IO_IN,
+				false, completion_ready, impl);
+		c->timer = pw_loop_add_timer(impl->data_loop, completion_timeout, impl);
+		if (!c->io || !c->timer) {
+			res = -EIO;
+			goto error_node;
+		}
+	}
 
 	pw_log_debug("%p: export node %p", filter, filter->node);
 
@@ -2138,6 +2392,8 @@ int pw_filter_set_active(struct pw_filter *filter, bool active)
 	if (filter->node == NULL)
 		return -EIO;
 
+	if (!active && impl->completion.ready)
+		atomic_fetch_add(&impl->completion.generation, 1);
 	pw_impl_node_set_active(filter->node, active);
 
 	if (!active || impl->drained)

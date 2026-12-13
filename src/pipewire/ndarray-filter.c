@@ -114,6 +114,7 @@ struct port_data {
 struct pw_ndarray_filter {
 	struct pw_main_loop *main_loop;
 	bool main_loop_entered;
+	bool completion_enabled, publication_granted;
 	struct pw_filter *filter;
 	struct spa_source *error_event;
 	struct spa_source *fifo_process_event;
@@ -1170,6 +1171,110 @@ static void dequeue_parameter(struct ndarray_port *port)
 		schedule_parameter(port, buffer);
 }
 
+static int publish_outputs(struct pw_ndarray_filter *filter, bool fifo_inputs)
+{
+	uint32_t i;
+	int res;
+
+	for (i = 0; i < filter->n_outputs; i++)
+		if ((res = validate_completed_output(filter->outputs[i],
+				filter->output_buffers[i],
+				&filter->process_outputs[i])) < 0)
+			return res;
+	for (i = 0; i < filter->n_outputs; i++) {
+		if (filter->process_outputs[i].flags &
+		    PW_NDARRAY_FILTER_BUFFER_FLAG_OUTPUT_UNAVAILABLE)
+			continue;
+		commit_output(filter->outputs[i], filter->output_buffers[i],
+				&filter->process_outputs[i]);
+		if (fifo_inputs)
+			ingress_trace_add(filter, 'O', filter->outputs[i],
+					filter->output_buffers[i], 0);
+		res = pw_filter_queue_buffer(filter->outputs[i]->filter_port,
+				filter->output_buffers[i]);
+		if (fifo_inputs && res < 0)
+			ingress_trace_add(filter, 'F', filter->outputs[i],
+					filter->output_buffers[i], res);
+		filter->output_buffers[i] = NULL;
+	}
+	return 0;
+}
+
+static void result_ready(void *data, bool current)
+{
+	struct pw_ndarray_filter *filter = data;
+	int res = 0;
+
+	if (atomic_load_explicit(&filter->destroying, memory_order_acquire))
+		return;
+	current &= atomic_load_explicit(&filter->prepared, memory_order_acquire);
+	for (uint32_t i = 0; current && i < filter->n_outputs; i++) {
+		if (!filter->output_buffers[i]) {
+			current = false;
+			break;
+		}
+		res = project_buffer(filter->output_buffers[i], filter->outputs[i],
+				true, &filter->process_outputs[i]);
+		if (res < 0)
+			current = false;
+	}
+	filter->publication_granted = false;
+	filter->in_process = true;
+	int result = filter->events.process(filter->user_data, NULL, 0,
+			current ? filter->process_outputs : NULL, current ? filter->n_outputs : 0);
+	filter->in_process = false;
+	if (res == 0)
+		res = result;
+	if (res == 0 && current) {
+		/* A deferred callback must publish its entire set under one
+		 * grant, or mark every output unavailable. */
+		for (uint32_t i = 0; i < filter->n_outputs; i++) {
+			bool available = !(filter->process_outputs[i].flags &
+				PW_NDARRAY_FILTER_BUFFER_FLAG_OUTPUT_UNAVAILABLE);
+			if (available != filter->publication_granted)
+				res = -EPROTO;
+		}
+		if (res == 0 && filter->publication_granted)
+			res = publish_outputs(filter, false);
+	}
+	if (res != 0) {
+		clear_output_chunks(filter);
+		signal_process_error(filter, res > 0 ? -EPROTO : res);
+	}
+}
+
+SPA_EXPORT
+int pw_ndarray_filter_enable_completion(struct pw_ndarray_filter *filter,
+		uint64_t timeout_ns, uint64_t margin_ns)
+{
+	if (!filter || filter->connected || filter->n_data_inputs != 1 ||
+	    filter->n_outputs == 0 || filter->n_parameter_inputs ||
+	    (filter->flags & (PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS |
+		PW_NDARRAY_FILTER_FLAG_INDEPENDENT_INPUTS)))
+		return -EINVAL;
+	int fd = pw_filter_enable_completion(filter->filter, timeout_ns, margin_ns,
+			result_ready, filter);
+	if (fd >= 0)
+		filter->completion_enabled = true;
+	return fd;
+}
+
+SPA_EXPORT
+int pw_ndarray_filter_defer(struct pw_ndarray_filter *filter)
+{
+	return filter && filter->in_process ? pw_filter_defer(filter->filter) : -EINVAL;
+}
+
+SPA_EXPORT
+int pw_ndarray_filter_can_publish(struct pw_ndarray_filter *filter)
+{
+	if (!filter || !filter->completion_enabled || !filter->in_process ||
+	    !pw_filter_can_publish(filter->filter))
+		return 0;
+	filter->publication_granted = true;
+	return 1;
+}
+
 static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 {
 	struct pw_ndarray_filter *filter = data;
@@ -1286,27 +1391,13 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 			res = -EPROTO;
 		goto error;
 	}
-	for (i = 0; i < filter->n_outputs; i++)
-		if ((res = validate_completed_output(filter->outputs[i],
-				filter->output_buffers[i],
-				&filter->process_outputs[i])) < 0)
-			goto error;
-	for (i = 0; i < filter->n_outputs; i++) {
-		if (filter->process_outputs[i].flags &
-		    PW_NDARRAY_FILTER_BUFFER_FLAG_OUTPUT_UNAVAILABLE)
-			continue;
-		commit_output(filter->outputs[i], filter->output_buffers[i],
-				&filter->process_outputs[i]);
-		if (fifo_inputs)
-			ingress_trace_add(filter, 'O', filter->outputs[i],
-					filter->output_buffers[i], 0);
-		res = pw_filter_queue_buffer(filter->outputs[i]->filter_port,
-				filter->output_buffers[i]);
-		if (fifo_inputs && res < 0)
-			ingress_trace_add(filter, 'F', filter->outputs[i],
-					filter->output_buffers[i], res);
-		filter->output_buffers[i] = NULL;
+	/* A deferred reservation may only publish from its completion. */
+	if (filter->completion_enabled && pw_filter_completion_pending(filter->filter)) {
+		recycle_inputs(filter);
+		return;
 	}
+	if ((res = publish_outputs(filter, fifo_inputs)) < 0)
+		goto error;
 	recycle_inputs(filter);
 	if (fifo_inputs)
 		schedule_fifo_backlog(filter);
@@ -1743,7 +1834,8 @@ reset_control:
 			return;
 		}
 		filter->last_reset_token = request.token;
-		res = filter->events.reset(filter->user_data);
+		res = filter->completion_enabled && pw_filter_completion_pending(filter->filter) ? -EBUSY :
+			filter->events.reset(filter->user_data);
 		if (res > 0)
 			res = -EPROTO;
 		if (publish_reset_control_status_or_fail(filter,

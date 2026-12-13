@@ -74,33 +74,48 @@ static int test_trigger(struct pw_node_target *target SPA_UNUSED,
 
 static void test_first_cycle(void)
 {
-	struct pw_impl_node driver = { 0 };
+	struct impl impl = { 0 };
+	struct pw_impl_node *driver = &impl.this;
 	struct pw_node_activation activation = { 0 };
+	struct pw_node_activation committing = { .publication_window = PW_PUBLICATION_HELD };
+	struct pw_node_activation peer = { .publication_window = PW_PUBLICATION_OPEN };
+	struct pw_node_target departing = { .id = 3, .activation = &committing, .trigger = test_trigger };
+	struct pw_node_target remaining = { .id = 2, .activation = &peer, .trigger = test_trigger };
 	struct spa_io_position position = { 0 };
 	struct spa_system system = {
 		.iface = SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_System,
 				SPA_VERSION_SYSTEM, &system_methods, NULL),
 	};
 
-	driver.driver_node = &driver;
-	driver.row_transport = true;
-	driver.rt.prepared = true;
-	driver.rt.target.activation = &activation;
-	driver.rt.target.system = &system;
-	driver.rt.position = &position;
+	driver->driver_node = driver;
+	driver->row_transport = true;
+	driver->rt.prepared = true;
+	driver->rt.target.activation = &activation;
+	driver->rt.target.system = &system;
+	driver->rt.position = &position;
 	SPA_ATOMIC_STORE(activation.status, PW_NODE_ACTIVATION_FINISHED);
-	spa_hook_list_init(&driver.rt_listener_list);
-	spa_list_init(&driver.rt.input_mix);
-	spa_list_init(&driver.rt.output_mix);
-	spa_list_init(&driver.rt.target_list);
-	spa_assert_se(node_ready(&driver, SPA_STATUS_HAVE_DATA) == 0);
-	spa_assert_se(driver.row_cycle_inflight);
+	spa_hook_list_init(&driver->rt_listener_list);
+	spa_list_init(&driver->rt.input_mix);
+	spa_list_init(&driver->rt.output_mix);
+	spa_list_init(&driver->rt.target_list);
+	/* A busy follower prevents reset of every target. Losing that peer
+	 * must not leave a claim in the surviving driver. */
+	spa_list_append(&driver->rt.target_list, &remaining.link);
+	spa_list_append(&driver->rt.target_list, &departing.link);
+	spa_assert_se(node_ready(driver, SPA_STATUS_HAVE_DATA) == -EBUSY);
+	spa_assert_se(activation.position.clock.cycle == 0);
+	spa_assert_se(peer.publication_window == PW_PUBLICATION_OPEN);
+	spa_list_remove(&departing.link);
+	spa_assert_se(node_ready(driver, SPA_STATUS_HAVE_DATA) == 0);
+	spa_assert_se(peer.publication_window == PW_PUBLICATION_OPEN);
+	spa_assert_se(driver->row_cycle_inflight);
 	spa_assert_se(activation.position.clock.cycle == 1);
 }
 
 static void test_borrowed_cycle(void)
 {
-	struct pw_impl_node driver = { 0 }, filter = { 0 };
+	struct impl impl = { 0 };
+	struct pw_impl_node *driver = &impl.this, filter = { 0 };
 	struct pw_impl_port input = { 0 }, output = { 0 };
 	struct pw_node_activation activation = { 0 },
 			filter_activation = { 0 };
@@ -121,21 +136,21 @@ static void test_borrowed_cycle(void)
 				SPA_VERSION_NODE, &tee_methods, NULL),
 	};
 
-	driver.driver_node = &driver;
-	driver.info.id = 1;
+	driver->driver_node = driver;
+	driver->info.id = 1;
 	output.mix = &tee;
-	driver.row_transport = true;
-	driver.row_cycle_inflight = true;
-	driver.rt.prepared = true;
-	driver.rt.target.activation = &activation;
-	driver.rt.target.system = &system;
-	driver.rt.position = &position;
-	spa_hook_list_init(&driver.rt_listener_list);
-	spa_list_init(&driver.rt.input_mix);
-	spa_list_init(&driver.rt.output_mix);
-	spa_list_append(&driver.rt.output_mix, &output.rt.node_link);
-	spa_list_init(&driver.rt.target_list);
-	spa_list_append(&driver.rt.target_list, &filter_target.link);
+	driver->row_transport = true;
+	driver->row_cycle_inflight = true;
+	driver->rt.prepared = true;
+	driver->rt.target.activation = &activation;
+	driver->rt.target.system = &system;
+	driver->rt.position = &position;
+	spa_hook_list_init(&driver->rt_listener_list);
+	spa_list_init(&driver->rt.input_mix);
+	spa_list_init(&driver->rt.output_mix);
+	spa_list_append(&driver->rt.output_mix, &output.rt.node_link);
+	spa_list_init(&driver->rt.target_list);
+	spa_list_append(&driver->rt.target_list, &filter_target.link);
 	spa_list_init(&filter.rt.input_mix);
 	spa_list_init(&filter.input_ports);
 	spa_list_append(&filter.input_ports, &input.link);
@@ -144,12 +159,12 @@ static void test_borrowed_cycle(void)
 	SPA_ATOMIC_STORE(filter_activation.status, PW_NODE_ACTIVATION_FINISHED);
 	filter_activation.active_driver_id = 1;
 	borrowed_row = true;
-	spa_assert_se(node_ready(&driver, SPA_STATUS_HAVE_DATA) == -EBUSY);
+	spa_assert_se(node_ready(driver, SPA_STATUS_HAVE_DATA) == -EBUSY);
 	spa_assert_se(activation.position.clock.cycle == 0);
 	spa_assert_se(SPA_ATOMIC_LOAD(filter_activation.status) ==
 			PW_NODE_ACTIVATION_FINISHED);
 	borrowed_row = false;
-	spa_assert_se(node_ready(&driver, SPA_STATUS_HAVE_DATA) == 0);
+	spa_assert_se(node_ready(driver, SPA_STATUS_HAVE_DATA) == 0);
 	spa_assert_se(activation.position.clock.cycle == 1);
 }
 

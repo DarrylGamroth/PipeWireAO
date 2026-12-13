@@ -137,6 +137,8 @@ struct fgn_link {
 
 struct fgn_publication {
 	struct spa_fgn_group_execution execution;
+	struct spa_fgn_group_async async;
+	bool pending;
 	bool can_reject;
 	struct fgn_port *input;
 	struct fgn_port **ports;
@@ -3129,12 +3131,45 @@ int spa_fgn_graph_deactivate(struct spa_fgn_graph *graph)
 	return res;
 }
 
+int spa_fgn_graph_enable_async(struct spa_fgn_graph *graph, int fd)
+{
+	spa_fgn_group_enable_async_func enable;
+	struct spa_fgn_group_async ops = { 0 };
+	struct fgn_publication *pub;
+	int res;
+
+	if (!graph || !graph->active || fd < 0)
+		return -EINVAL;
+	pub = &graph->publication;
+	if (!pub->execution.process || graph->independent_inputs)
+		return -ENOTSUP;
+	if (pub->async.submit)
+		return 0;
+	enable = (spa_fgn_group_enable_async_func)dlsym(graph->order[0]->library,
+			SPA_FGN_GROUP_ENABLE_ASYNC_NAME);
+	if (!enable)
+		return -ENOTSUP;
+	res = enable(pub->execution.data, fd, &ops);
+	if (res != 0)
+		return res < 0 ? res : -EPROTO;
+	if (!ops.submit || !ops.complete || !ops.reset)
+		return -EPROTO;
+	pub->async = ops;
+	return 0;
+}
+
 int spa_fgn_graph_reset(struct spa_fgn_graph *graph)
 {
 	uint32_t i;
 
 	if (graph == NULL)
 		return -EINVAL;
+	if (graph->publication.async.reset) {
+		struct fgn_publication *pub = &graph->publication;
+		int res = pub->pending ? -EBUSY : pub->async.reset(pub->execution.data);
+		if (res != 0)
+			return res < 0 ? res : -EPROTO;
+	}
 	if (graph->composition_identity.generation == UINT64_MAX)
 		return -EOVERFLOW;
 	for (i = 0; i < graph->n_nodes; i++) {
@@ -3667,6 +3702,15 @@ static int process_publication(struct spa_fgn_graph *graph)
 			.size = port->payload_size,
 		};
 	}
+	if (pub->async.submit) {
+		res = pub->async.submit(pub->execution.data,
+				SPA_PTROFF(data->data, data->chunk->offset, void),
+				pub->input->payload_size);
+		if (res != 0)
+			return res < 0 ? res : -EPROTO;
+		pub->pending = true;
+		return SPA_FGN_PROCESS_RESULT_PENDING;
+	}
 	res = pub->execution.process(pub->execution.data,
 			SPA_PTROFF(data->data, data->chunk->offset, void),
 			pub->input->payload_size, pub->payloads, graph->n_outputs);
@@ -3675,6 +3719,33 @@ static int process_publication(struct spa_fgn_graph *graph)
 	/* Only payload ranges were lent. Descriptors and chunks stay host-owned. */
 	for (uint32_t i = 0; i < graph->n_outputs; i++)
 		pub->ports[i]->cycle_chunk->size = pub->ports[i]->payload_size;
+	return 0;
+}
+
+int spa_fgn_graph_complete(struct spa_fgn_graph *graph, bool accept)
+{
+	struct fgn_publication *pub;
+	int res;
+
+	if (!graph || !graph->publication.pending)
+		return -EINVAL;
+	pub = &graph->publication;
+	res = pub->async.complete(pub->execution.data, accept ? pub->payloads : NULL,
+			accept ? graph->n_outputs : 0, accept);
+	pub->pending = false;
+	if (res == SPA_FGN_SAMPLE_REJECTED && (!accept || pub->can_reject)) {
+#ifdef PW_ENABLE_DIAGNOSTIC_TRACE
+		pub->rejected++;
+#endif
+		return SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED;
+	}
+	if (res != 0 || !accept)
+		return res < 0 ? res : -EPROTO;
+	for (uint32_t i = 0; i < graph->n_outputs; i++)
+		pub->ports[i]->cycle_chunk->size = pub->ports[i]->payload_size;
+#ifdef PW_ENABLE_DIAGNOSTIC_TRACE
+	pub->published++;
+#endif
 	return 0;
 }
 
@@ -3694,6 +3765,8 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 		return -EINVAL;
 	if (!graph->process_thread_prepared)
 		return -EAGAIN;
+	if (graph->publication.pending)
+		return -EBUSY;
 	for (i = 0; i < n_inputs; i++) {
 		struct fgn_port *port = graph->inputs[i];
 		port->cycle_buffer = NULL;
@@ -3750,6 +3823,12 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 		status |= SPA_FGN_PROCESS_RESULT_PROPS_CHANGED;
 	if (graph->publication.execution.process) {
 		res = process_publication(graph);
+		if (res == SPA_FGN_PROCESS_RESULT_PENDING)
+			return status | res;
+		if (res == SPA_FGN_GROUP_RETRY && graph->publication.async.submit) {
+			res = -ENOTSUP;
+			goto clear_outputs;
+		}
 		if (res == SPA_FGN_SAMPLE_REJECTED && graph->publication.can_reject) {
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
 			graph->publication.rejected++;

@@ -232,6 +232,25 @@ uint64_t pw_filter_get_nsec(struct pw_filter *filter);
  * is assigned after pw_filter_connect(). Since 1.1.0 */
 struct pw_loop *pw_filter_get_data_loop(struct pw_filter *filter);
 
+/** Before connecting a single-input RT follower, obtain an owned nonblocking
+ * eventfd for a single outstanding result. Write one uint64_t after staging
+ * completes. The data loop calls ready once per signal. A false current flag
+ * requires draining without publication. The deadline starts at filter ingress.
+ * Expiry finishes the activation without releasing the worker's storage.
+ * Requires a non-polling data loop and a driver supporting publication windows.
+ * The configured margin must cover the remaining work after can_publish.
+ * A successful claim excludes driver reset until this activation finishes.
+ * A concurrent driver trigger returns -EBUSY. Keep callback data and the
+ * worker alive through disconnect. Reconnecting with work outstanding is
+ * unsupported. */
+int pw_filter_enable_completion(struct pw_filter *filter, uint64_t timeout_ns,
+		uint64_t margin_ns, void (*ready)(void *, bool), void *data);
+/** Data-loop only. Defer during process, check again immediately before commit. */
+int pw_filter_defer(struct pw_filter *filter);
+bool pw_filter_completion_pending(struct pw_filter *filter);
+bool pw_filter_can_publish(struct pw_filter *filter);
+
+
 /** Get a buffer that can be filled for output ports or consumed
  * for input ports. RT safe. */
 struct pw_buffer *pw_filter_dequeue_buffer(void *port_data);
