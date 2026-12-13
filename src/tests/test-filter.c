@@ -134,6 +134,10 @@ static void test_create(void)
 	spa_assert_se(pw_filter_get_state(filter, &error) == PW_FILTER_STATE_UNCONNECTED);
 	spa_assert_se(error == NULL);
 	spa_assert_se(pw_filter_get_port_info(filter, NULL, &info, sizeof(info)) == -EIO);
+	spa_assert_se(pw_filter_add_port(filter, PW_DIRECTION_INPUT, 0, SIZE_MAX,
+				NULL, NULL, 0) == NULL);
+	spa_assert_se(pw_filter_add_port(filter, PW_DIRECTION_INPUT, 0, 0,
+				pw_properties_new(PW_KEY_FORMAT_DSP, "invalid", NULL), NULL, 0) == NULL);
 	/* check name */
 	spa_assert_se(spa_streq(pw_filter_get_name(filter), "test"));
 

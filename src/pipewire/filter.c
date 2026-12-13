@@ -223,7 +223,7 @@ struct stream {
 	unsigned recheck_format:1;
 
 	/* from here is what the caller gets as user_data */
-	uint8_t user_data[0];
+	_Alignas(max_align_t) uint8_t user_data[];
 };
 
 struct filter {
@@ -789,9 +789,15 @@ static int impl_enum_params(void *object, int seq, uint32_t id, uint32_t start, 
 	pw_log_debug("%p: %d id:%u %u %u", impl, seq, id, start, num);
 
 	switch (id) {
-	case SPA_PARAM_Tag:
 	case SPA_PARAM_PropInfo:
-	case SPA_PARAM_Props:
+	case SPA_PARAM_Props: {
+		/* Explicit node controls own this parameter namespace. */
+		int res = enum_params(impl, NULL, seq, id, start, num, filter);
+		if (res != -ENOENT)
+			return res;
+		return streams_enum_params(impl, seq, id, start, num, filter);
+	}
+	case SPA_PARAM_Tag:
 		return streams_enum_params(impl, seq, id, start, num, filter);
 	case SPA_PARAM_EnumPortConfig:
 	case SPA_PARAM_PortConfig:
@@ -1873,7 +1879,7 @@ static int impl_port_reuse_buffer(void *object, uint32_t port_id, uint32_t buffe
 	if ((port = get_port(impl, SPA_DIRECTION_OUTPUT, port_id)) == NULL)
 		return -EINVAL;
 	stream = port->stream;
-	if (buffer_id >= stream->n_buffers)
+	if (!stream->convert && buffer_id >= stream->n_buffers)
 		return -EINVAL;
 
 	pw_log_trace("%p: recycle buffer %d", impl, buffer_id);
@@ -2326,16 +2332,26 @@ static const struct spa_node_methods impl_node = {
 };
 
 static struct stream *alloc_stream(struct filter *filter,
-		enum spa_direction direction, uint32_t user_data_size)
+		enum spa_direction direction, size_t user_data_size)
 {
 	struct stream *s;
 
-	s = calloc(1, sizeof(struct stream) + user_data_size);
+	if (user_data_size > SIZE_MAX - sizeof(*s)) {
+		errno = EOVERFLOW;
+		return NULL;
+	}
+	s = calloc(1, sizeof(*s) + user_data_size);
+	if (s == NULL)
+		return NULL;
 	s->filter = filter;
 	s->direction = direction;
 	s->latency[SPA_DIRECTION_INPUT] = SPA_LATENCY_INFO(SPA_DIRECTION_INPUT);
 	s->latency[SPA_DIRECTION_OUTPUT] = SPA_LATENCY_INFO(SPA_DIRECTION_OUTPUT);
 	s->id = pw_map_insert_new(&filter->streams, s);
+	if (s->id == SPA_ID_INVALID) {
+		free(s);
+		return NULL;
+	}
 
 	spa_list_init(&s->port_list);
 	spa_list_init(&s->param_list);
@@ -3627,8 +3643,8 @@ void *pw_filter_add_port(struct pw_filter *filter,
 
 
 error_free:
-	clear_params(impl, s, SPA_ID_INVALID, PARAM_FLAG_USER|PARAM_FLAG_CONVERT);
-	free(s);
+	free_stream(impl, s);
+	return NULL;
 error_cleanup:
 	pw_properties_free(props);
 	return NULL;
@@ -3726,17 +3742,21 @@ int pw_filter_get_time(struct pw_filter *filter, struct pw_time *time)
 	int res;
 
 	res = pw_filter_get_port_info(filter, NULL, &info, sizeof(info));
-	time->now = info.now;
-	time->rate = info.rate;
-	time->ticks = info.ticks;
+	*time = (struct pw_time) {
+		.now = info.now,
+		.rate = info.rate,
+		.ticks = info.ticks,
+		.delay = info.delay,
+	};
 
 	return res;
 }
 
 SPA_EXPORT
 int pw_filter_get_port_info(struct pw_filter *filter, void *port_data,
-		struct pw_filter_port_info *info, size_t info_size)
+		struct pw_filter_port_info *result, size_t info_size)
 {
+	struct pw_filter_port_info snapshot, *info = &snapshot;
 	struct filter *impl = SPA_CONTAINER_OF(filter, struct filter, this);
 	struct stream *s = port_data ? SPA_CONTAINER_OF(port_data, struct stream, user_data) : NULL;
 	uintptr_t seq1, seq2;
@@ -3749,7 +3769,7 @@ int pw_filter_get_port_info(struct pw_filter *filter, void *port_data,
 
 	do {
 		seq1 = SPA_SEQ_READ(impl->seq);
-		memcpy(info, &impl->port_info, SPA_MIN(info_size, sizeof(struct pw_filter_port_info)));
+		snapshot = impl->port_info;
 		quantum = impl->quantum;
 		if (s) {
 			rate_size = s->rate_size;
@@ -3786,6 +3806,8 @@ int pw_filter_get_port_info(struct pw_filter *filter, void *port_data,
 				s->queued.outcount, s->queued.incount,
 				avail_buffers, s->n_buffers);
 	}
+	if (info_size > 0)
+		memcpy(result, &snapshot, SPA_MIN(info_size, sizeof(snapshot)));
 	return filter->state == PW_FILTER_STATE_STREAMING ? 0 : -EIO;
 }
 
