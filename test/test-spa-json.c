@@ -9,6 +9,7 @@
 
 #include <spa/utils/defs.h>
 #include <spa/utils/json.h>
+#include <spa/utils/json-builder.h>
 #include <spa/utils/string.h>
 #include <spa/utils/cleanup.h>
 
@@ -1195,8 +1196,30 @@ PWTEST(json_object_find)
 }
 
 
+PWTEST(json_reformat_keys)
+{
+	const char *json = "{\"shape\":[{\"a\\\"b\":true}],\"name\":\"x\"}";
+	spa_autofree char *out = spa_json_builder_reformat(json, 0);
+	spa_autofree char *mixed = spa_json_builder_reformat("{ bare = { \"a\" = 42 } }", 0);
+	struct spa_json_builder b;
+	char buf[128];
+
+	pwtest_ptr_notnull(out);
+	pwtest_str_eq(out, json);
+	pwtest_ptr_notnull(mixed);
+	pwtest_str_eq(mixed, "{\"bare\":{\"a\":42}}");
+	pwtest_int_eq(spa_json_builder_membuf(&b, buf, sizeof(buf), 0), 0);
+	spa_json_builder_object_push(&b, NULL, "{");
+	spa_json_builder_object_value(&b, true, "\"key\"", "{\"a\":1}");
+	spa_json_builder_pop(&b, "}");
+	pwtest_int_eq(spa_json_builder_close(&b), 0);
+	pwtest_str_eq(buf, "{\"\\\"key\\\"\":{\"a\":1}}");
+	return PWTEST_PASS;
+}
+
 PWTEST_SUITE(spa_json)
 {
+	pwtest_add(json_reformat_keys, PWTEST_NOARG);
 	pwtest_add(json_abi, PWTEST_NOARG);
 	pwtest_add(json_parse, PWTEST_NOARG);
 	pwtest_add(json_parse_fail, PWTEST_NOARG);
