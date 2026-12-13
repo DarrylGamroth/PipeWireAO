@@ -630,7 +630,8 @@ struct pw_node_activation {
 	uint64_t prev_awake_time;
 	uint64_t prev_finish_time;
 	uint32_t signal_time_seq;			/* sequence lock for signal_time */
-	uint32_t padding[6];				/* must be 0 */
+	uint32_t publication_window;			/* per-follower publication gate */
+	uint32_t padding[5];				/* must be 0 */
 
 	uint32_t client_version;			/* verions of client, see above */
 	uint32_t server_version;			/* verions of server, see above */
@@ -684,6 +685,35 @@ static inline void pw_node_activation_update_flag(struct pw_node_activation *a,
 		__atomic_fetch_or(&a->flags, flag, __ATOMIC_SEQ_CST);
 	else
 		__atomic_fetch_and(&a->flags, ~flag, __ATOMIC_SEQ_CST);
+}
+
+/* Stored in formerly zero padding. Only a deferred follower requests a
+ * window. Its claim dies with its own target, even on remote client exit.
+ * A driver without this protocol leaves the request unacknowledged. */
+enum pw_publication_window {
+	PW_PUBLICATION_NONE,
+	PW_PUBLICATION_REQUESTED,
+	PW_PUBLICATION_OPEN,
+	PW_PUBLICATION_HELD,
+	PW_PUBLICATION_CLOSING,
+};
+
+static inline bool pw_node_activation_close_window(struct pw_node_activation *a)
+{
+	uint32_t window = SPA_ATOMIC_LOAD(a->publication_window);
+
+	if (window == PW_PUBLICATION_OPEN)
+		return SPA_ATOMIC_CAS(a->publication_window, PW_PUBLICATION_OPEN,
+				PW_PUBLICATION_CLOSING);
+	return window != PW_PUBLICATION_HELD;
+}
+
+static inline void pw_node_activation_open_window(struct pw_node_activation *a)
+{
+	uint32_t window = SPA_ATOMIC_LOAD(a->publication_window);
+
+	if (window == PW_PUBLICATION_CLOSING || window == PW_PUBLICATION_REQUESTED)
+		SPA_ATOMIC_STORE(a->publication_window, PW_PUBLICATION_OPEN);
 }
 
 static inline bool pw_node_activation_is_polling(const struct pw_node_activation *a)
@@ -1557,6 +1587,10 @@ int pw_impl_port_set_mix(struct pw_impl_port *port, struct spa_node *node, uint3
 
 int pw_impl_port_init_mix(struct pw_impl_port *port, struct pw_impl_port_mix *mix);
 bool pw_impl_port_has_reliable_peer(struct pw_impl_port *port);
+bool pw_impl_node_completion_current(struct pw_impl_node *node);
+void pw_impl_node_defer_completion(struct pw_impl_node *node);
+void pw_impl_node_complete(struct pw_impl_node *node, int status);
+
 void pw_impl_node_adjust_reliable_output_ports(struct pw_impl_node *node, int count);
 void pw_impl_port_collect_reliable_output_return(struct pw_impl_port *port);
 int pw_impl_port_reuse_reliable_input(struct pw_impl_port *port);

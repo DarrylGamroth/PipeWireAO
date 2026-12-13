@@ -283,6 +283,21 @@ int pw_ndarray_filter_new(const struct pw_ndarray_filter_config *config,
  */
 struct pw_loop *pw_ndarray_filter_get_loop(struct pw_ndarray_filter *filter);
 
+/** Enable one deferred result before connect. Returns a caller-owned eventfd.
+ * Stage inputs, withdraw all outputs, call defer and signal once when ready.
+ * The same data loop reenters process with zero inputs and fresh output views.
+ * Zero outputs indicate cancellation. Drain without publishing in that case.
+ * Cancellation can overlap control-thread deactivation or run after it.
+ * Synchronize shared owner state. Keep the owner and its descriptor
+ * alive until destruction and join the worker before closing the descriptor.
+ * Mark every output unavailable until can_publish grants the whole set.
+ * Call it once immediately before accepting a successful result. */
+int pw_ndarray_filter_enable_completion(struct pw_ndarray_filter *filter,
+		uint64_t timeout_ns, uint64_t margin_ns);
+int pw_ndarray_filter_defer(struct pw_ndarray_filter *filter);
+int pw_ndarray_filter_can_publish(struct pw_ndarray_filter *filter);
+
+
 /** Add the configured node and ports to the selected PipeWire remote. */
 int pw_ndarray_filter_connect(struct pw_ndarray_filter *filter);
 

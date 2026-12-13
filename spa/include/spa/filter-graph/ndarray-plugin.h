@@ -37,6 +37,7 @@ extern "C" {
 
 /** Optional cold, synchronous execution-group extension; ABI 8 is unchanged. */
 #define SPA_FGN_PREPARE_GROUP_NAME "spa_fgn_prepare_group"
+#define SPA_FGN_GROUP_ENABLE_ASYNC_NAME "spa_fgn_group_enable_async"
 #define SPA_FGN_GROUP_INPUT_FEEDBACK (1u << 0)
 #define SPA_FGN_GROUP_INPUT_PARAMETER (1u << 1)
 #define SPA_FGN_GROUP_OUTPUT_VISIBLE (1u << 0)
@@ -81,6 +82,22 @@ struct spa_fgn_group_execution {
 			const struct spa_fgn_group_output *outputs, uint32_t n_outputs);
 	void (*destroy)(void *data);
 };
+
+/** Optional completion interface for a whole-graph execution. Called
+ * quiescently after admission. The host owns the nonblocking eventfd until
+ * destroy returns. Submit copies input before return and signals once after
+ * completion, including failure. Complete is serialized with submit and
+ * called exactly once per signal. On discard pass NULL, 0, false. Only
+ * a successful accepted result advances state. No asynchronous retry may
+ * run member callbacks on borrowed inputs. Reset requires an idle worker. */
+struct spa_fgn_group_async {
+	int (*submit)(void *data, const void *input, size_t bytes);
+	int (*complete)(void *data, const struct spa_fgn_group_output *outputs,
+			uint32_t count, bool accept);
+	int (*reset)(void *data);
+};
+typedef int (*spa_fgn_group_enable_async_func)(void *data, int fd,
+		struct spa_fgn_group_async *ops);
 
 /**
  * An optional library symbol with this signature prepares nodes in processing
