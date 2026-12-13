@@ -1834,10 +1834,16 @@ reset_control:
 			return;
 		}
 		filter->last_reset_token = request.token;
-		res = filter->completion_enabled && pw_filter_completion_pending(filter->filter) ? -EBUSY :
-			filter->events.reset(filter->user_data);
-		if (res > 0)
-			res = -EPROTO;
+		if (filter->completion_enabled && pw_filter_completion_pending(filter->filter)) {
+			res = -EAGAIN;
+		} else {
+			/* An owner failure cannot guarantee the reset was unapplied. */
+			res = filter->events.reset(filter->user_data);
+			if (res == -EAGAIN)
+				res = -EBUSY;
+			if (res > 0)
+				res = -EPROTO;
+		}
 		if (publish_reset_control_status_or_fail(filter,
 				request.token, res) < 0 || res < 0)
 			return;
@@ -2149,8 +2155,10 @@ int pw_ndarray_filter_new(const struct pw_ndarray_filter_config *config,
 	}
 	if (filter->flags & PW_NDARRAY_FILTER_FLAG_OWNER_RUN_CONTROL)
 		pw_properties_set(properties, PW_AO_RUN_CONTROL_KEY_ENABLED, "true");
-	if (filter->flags & PW_NDARRAY_FILTER_FLAG_OWNER_RESET_CONTROL)
+	if (filter->flags & PW_NDARRAY_FILTER_FLAG_OWNER_RESET_CONTROL) {
 		pw_properties_set(properties, PW_AO_RESET_CONTROL_KEY_ENABLED, "true");
+		pw_properties_set(properties, PW_AO_RESET_CONTROL_KEY_RETRY_ON_DRAIN, "true");
+	}
 	filter->filter = pw_filter_new_simple(
 			pw_main_loop_get_loop(filter->main_loop), filter->node_name,
 			properties, &filter_events, filter);

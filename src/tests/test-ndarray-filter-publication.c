@@ -13,7 +13,9 @@
 #define pw_filter_set_error test_filter_set_error
 #define pw_main_loop_quit test_main_loop_quit
 #define pw_main_loop_run test_main_loop_run
+#define pw_filter_completion_pending test_completion_pending
 #include "../pipewire/ndarray-filter.c"
+#undef pw_filter_completion_pending
 #undef pw_main_loop_run
 #undef pw_main_loop_quit
 #undef pw_filter_set_error
@@ -33,6 +35,13 @@ static struct pw_ao_reset_control_status observed_reset_status;
 static uint32_t set_error_calls;
 static uint32_t quit_calls;
 static uint32_t reset_calls;
+static bool pending;
+static int reset_return;
+
+bool test_completion_pending(struct pw_filter *filter SPA_UNUSED)
+{
+	return pending;
+}
 static uint32_t owner_props_calls;
 static uint8_t owner_props_buffer[256];
 static uint8_t stable_prop_info_buffers[2][256];
@@ -110,7 +119,7 @@ int test_main_loop_run(struct pw_main_loop *loop)
 static int reset_owner(void *data)
 {
 	reset_calls++;
-	return 0;
+	return reset_return;
 }
 
 static int get_owner_props(void *data SPA_UNUSED,
@@ -262,6 +271,37 @@ static void test_rejected_run_status_failure_is_terminal(void)
 	spa_assert_se(pw_ndarray_filter_run(&filter) == -ENOMEM);
 }
 
+static void test_only_unapplied_drain_can_retry(void)
+{
+	struct pw_ndarray_filter filter;
+	uint8_t data[2048];
+	struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(data, sizeof(data));
+	struct spa_pod *request;
+
+	init_filter(&filter, PW_NDARRAY_FILTER_FLAG_OWNER_RESET_CONTROL);
+	filter.completion_enabled = true;
+	filter.events.reset = reset_owner;
+	update_result = reset_calls = 0;
+	pending = true;
+	request = pw_ao_reset_control_build_request(&builder, 43);
+	spa_assert_se(request != NULL);
+	filter_param_changed(&filter, NULL, SPA_PARAM_Props, request);
+	spa_assert_se(filter.completed_reset_token == 43 && filter.reset_result == -EAGAIN);
+	spa_assert_se(reset_calls == 0);
+
+	pending = false;
+	filter_param_changed(&filter, NULL, SPA_PARAM_Props, request);
+	spa_assert_se(filter.reset_result == -EALREADY && reset_calls == 0);
+	/* The owner may have changed state before failing. */
+	reset_return = -EAGAIN;
+	request = pw_ao_reset_control_build_request(&builder, 44);
+	spa_assert_se(request != NULL);
+	filter_param_changed(&filter, NULL, SPA_PARAM_Props, request);
+	spa_assert_se(filter.completed_reset_token == 44 && filter.reset_result == -EBUSY);
+	spa_assert_se(reset_calls == 1);
+	reset_return = 0;
+}
+
 static void test_applied_reset_status_failure_is_terminal(void)
 {
 	struct pw_ndarray_filter filter;
@@ -313,6 +353,7 @@ int main(int argc SPA_UNUSED, char *argv[] SPA_UNUSED)
 	test_stable_prop_info_is_batched();
 	test_complete_props_are_republished_together();
 	test_rejected_run_status_failure_is_terminal();
+	test_only_unapplied_drain_can_retry();
 	test_applied_reset_status_failure_is_terminal();
 	test_successful_status_publication_commits_completion();
 	return 0;

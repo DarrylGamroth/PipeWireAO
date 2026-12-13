@@ -1553,8 +1553,14 @@ static void filter_param_changed(void *data, void *port_data,
 					impl->last_reset_token = reset.token;
 				if (res >= 0) {
 					pthread_mutex_lock(&impl->control_lock);
-					res = pw_filter_completion_pending(impl->filter) ? -EBUSY :
-						spa_fgn_graph_reset(impl->graph);
+					if (pw_filter_completion_pending(impl->filter)) {
+						res = -EAGAIN;
+					} else {
+						/* Earlier nodes may already have reset. */
+						res = spa_fgn_graph_reset(impl->graph);
+						if (res == -EAGAIN)
+							res = -EBUSY;
+					}
 					if (res >= 0) {
 						reset_feedback_bridges(impl);
 						atomic_store_explicit(&impl->process_error, 0,
@@ -2063,8 +2069,10 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 		pw_properties_set(properties, PW_KEY_HEADER_PTS_CLOCK, "unavailable");
 	if (pw_properties_get(properties, PW_KEY_HEADER_PTS_ABSOLUTE_CONVERSION) == NULL)
 		pw_properties_set(properties, PW_KEY_HEADER_PTS_ABSOLUTE_CONVERSION, "unavailable");
-	if (impl->reset_control)
+	if (impl->reset_control) {
 		pw_properties_set(properties, PW_AO_RESET_CONTROL_KEY_ENABLED, "true");
+		pw_properties_set(properties, PW_AO_RESET_CONTROL_KEY_RETRY_ON_DRAIN, "true");
+	}
 	remote = pw_properties_get(properties, PW_KEY_REMOTE_NAME);
 	impl->core = pw_context_get_object(context, PW_TYPE_INTERFACE_Core);
 	if (impl->core == NULL) {
