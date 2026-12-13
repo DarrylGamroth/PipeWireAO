@@ -1342,7 +1342,11 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 		impl->process_inputs[bridge->input_port] = &bridge->input.buffer;
 		impl->process_outputs[bridge->output_port] = &bridge->output.buffer;
 	}
-	if (ready) {
+	/* Reserve the wakeup before submission. Every started worker needs
+	 * a completion callback even if publication is revoked. */
+	if (ready && impl->completion_fd >= 0 && (res = pw_filter_defer(impl->filter)) < 0) {
+		finish_sample(impl, res);
+	} else if (ready) {
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
 		struct fgn_process_trace_record *record = fgn_process_trace_begin(
 				&impl->process_trace,
@@ -1356,10 +1360,9 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 #endif
 		if (res >= 0 && (res & SPA_FGN_PROCESS_RESULT_PENDING)) {
 			impl->pending_status = res & ~SPA_FGN_PROCESS_RESULT_PENDING;
-			res = pw_filter_defer(impl->filter);
-			if (res < 0)
-				finish_sample(impl, res);
 		} else {
+			if (impl->completion_fd >= 0)
+				pw_filter_cancel_defer(impl->filter);
 			finish_sample(impl, res);
 		}
 	}
