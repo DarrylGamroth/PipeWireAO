@@ -112,10 +112,66 @@ if get_option('spa-plugins').allowed()
     lhdc_dep = dependency('lhdcv5', required : get_option('bluez5-codec-lhdc'))
     summary({'LHDC v5': lhdc_dep.found()}, bool_yn: true, section: 'Bluetooth audio codecs')
 
+    ssc_codec_option = get_option('bluez5-codec-ssc')
+    ssc_dep = dependency('libscalablecodec', required : get_option('bluez5-codec-ssc'))
+    summary({'SSC': ssc_codec_option.allowed()}, bool_yn: true, section: 'Bluetooth audio codecs')
+
     aptx_dep = dependency('libfreeaptx', required : get_option('bluez5-codec-aptx'))
     summary({'aptX': aptx_dep.found()}, bool_yn: true, section: 'Bluetooth audio codecs')
-    fdk_aac_dep = dependency('fdk-aac', required : get_option('bluez5-codec-aac'))
-    summary({'AAC': fdk_aac_dep.found()}, bool_yn: true, section: 'Bluetooth audio codecs')
+    aac_dep = dependency('', required: false)
+    aac_found_lib = ''
+    if get_option('bluez5-codec-aac').allowed()
+      foreach aaclib : get_option('bluez5-codec-aac-libs')
+        if aaclib == 'fdk-aac'
+          fdk_aac_dep = dependency('fdk-aac', required : false)
+          if fdk_aac_dep.found()
+            aac_dep = declare_dependency(compile_args : '-DHAVE_FDK_AAC', dependencies : fdk_aac_dep)
+            aac_found_lib = ' (FDK-AAC)'
+            break
+          endif
+        elif aaclib == 'faac'
+          faac_dep = dependency('faac', required : false)
+          if not faac_dep.found()
+            faac_dep = cc.find_library('faac', has_headers : ['faac.h'], required : false)
+          endif
+          if not faac_dep.found() or not cc.has_member('faac_params', 'peak_bit_rate',
+                prefix : '#include <faac.h>', dependencies : faac_dep)
+            # missing, or older than FAAC 3.0 which cannot limit the frame size
+            continue
+          endif
+
+          # FAAD3 is LGPL-2.1+, FAAD2 is GPL-2.0+ and only used when allowed
+          faad_args = []
+          faad_name = 'FAAD3'
+          faad_dep = dependency('faad3', required : false)
+          if faad_dep.found()
+            faad_args += '-DHAVE_FAAD3'
+          elif not get_option('bluez5-codec-aac-faad2')
+            continue
+          else
+            faad_name = 'FAAD2 (GPL)'
+            faad_dep = dependency('faad2', required : false)
+            if not faad_dep.found()
+              faad_dep = cc.find_library('faad', has_headers : ['neaacdec.h'], required : false)
+            endif
+            if not faad_dep.found()
+              continue
+            endif
+          endif
+
+          faac_args = ['-DHAVE_FAAC']
+
+          aac_dep = declare_dependency(compile_args : faac_args + faad_args,
+                                       dependencies : [ faac_dep, faad_dep ])
+          aac_found_lib = ' (FAAC + @0@)'.format(faad_name)
+          break
+        endif
+      endforeach
+      if not aac_dep.found() and get_option('bluez5-codec-aac').enabled()
+        error('bluez5-codec-aac enabled, but none of the libraries in bluez5-codec-aac-libs were found (FAAC needs version 3.0 and FAAD3, or FAAD2 with bluez5-codec-aac-faad2)')
+      endif
+    endif
+    summary({'AAC' + aac_found_lib: aac_dep.found()}, bool_yn: true, section: 'Bluetooth audio codecs')
     lc3plus_dep = dependency('lc3plus', required : false)
     if not lc3plus_dep.found()
       lc3plus_lc3plus_h_dep = cc.find_library('LC3plus', has_headers: ['lc3plus.h'], required : get_option('bluez5-codec-lc3plus'))

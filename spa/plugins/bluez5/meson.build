@@ -8,6 +8,7 @@ cdata.set('HAVE_BLUEZ_5_BACKEND_HFP_NATIVE', get_option('bluez5-backend-hfp-nati
 cdata.set('HAVE_BLUEZ_5_BACKEND_NATIVE_MM', get_option('bluez5-backend-native-mm').allowed())
 cdata.set('HAVE_BLUEZ_5_BACKEND_OFONO', get_option('bluez5-backend-ofono').allowed())
 cdata.set('HAVE_BLUEZ_5_BACKEND_HSPHFPD', get_option('bluez5-backend-hsphfpd').allowed())
+cdata.set('HAVE_BLUEZ_5_BACKEND_BLUEZ_TELEPHONY', get_option('bluez5-backend-bluez-telephony').allowed())
 cdata.set('HAVE_BLUEZ_5_HCI', dependency('bluez', version: '< 6', required: false).found())
 
 bluez5_sources = [
@@ -65,6 +66,13 @@ if get_option('bluez5-backend-hsphfpd').allowed()
   bluez5_sources += ['backend-hsphfpd.c']
 endif
 
+if get_option('bluez5-backend-bluez-telephony').allowed()
+  if libusb_dep.found()
+    bluez5_deps += libusb_dep
+  endif
+  bluez5_sources += ['backend-bluez-telephony.c']
+endif
+
 if get_option('bluez5-codec-lc3').allowed() and lc3_dep.found()
   bluez5_deps += lc3_dep
 endif
@@ -114,14 +122,24 @@ bluez_codec_hfp_msbc = shared_library('spa-codec-bluez5-hfp-msbc',
   install : true,
   install_dir : spa_plugindir / 'bluez5')
 
-if fdk_aac_dep.found()
+if aac_dep.found()
   bluez_codec_aac = shared_library('spa-codec-bluez5-aac',
     [ 'a2dp-codec-aac.c', 'media-codecs.c' ],
     include_directories : [ configinc ],
     c_args : codec_args,
-    dependencies : [ spa_dep, fdk_aac_dep ],
+    dependencies : [ spa_dep, aac_dep ],
     install : true,
     install_dir : spa_plugindir / 'bluez5')
+
+  if get_option('tests').enabled()
+    test('test-a2dp-codec-aac',
+      executable('test-a2dp-codec-aac',
+        [ 'test-a2dp-codec-aac.c', 'a2dp-codec-aac.c', 'media-codecs.c' ],
+        include_directories : [ configinc ],
+        c_args : codec_args,
+        dependencies : [ spa_dep, aac_dep, mathlib ]),
+      timeout : 120)
+  endif
 endif
 
 if aptx_dep.found()
@@ -158,6 +176,16 @@ if lhdc_dep.found()
     include_directories : [ configinc ],
     c_args : codec_args,
     dependencies : [ spa_dep, lhdc_dep ],
+    install : true,
+    install_dir : spa_plugindir / 'bluez5')
+endif
+
+if ssc_dep.found()
+  bluez_codec_ssc = shared_library('spa-codec-bluez5-ssc',
+    [ 'a2dp-codec-ssc.c', 'media-codecs.c' ],
+    include_directories : [ configinc ],
+    c_args : codec_args,
+    dependencies : [ spa_dep, ssc_dep, mathlib ],
     install : true,
     install_dir : spa_plugindir / 'bluez5')
 endif
@@ -238,6 +266,7 @@ endif
 
 test_apps = [
   'test-midi',
+  'test-aac-latm',
 ]
 bluez5_test_sources = [ 'midi-parser.c' ]
 if get_option('bluez5-codec-g722').allowed()

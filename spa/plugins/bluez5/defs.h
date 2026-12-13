@@ -852,6 +852,10 @@ void spa_bt_quirks_destroy(struct spa_bt_quirks *quirks);
 
 int spa_bt_adapter_has_msbc(struct spa_bt_adapter *adapter);
 
+#ifdef HAVE_LIBUSB
+bool spa_bt_adapter_has_usb_altsetting_6(struct spa_log *log, uint16_t vendor_id, uint16_t product_id);
+#endif
+
 struct spa_bt_backend_implementation {
 #define SPA_VERSION_BT_BACKEND_IMPLEMENTATION	0
 	uint32_t version;
@@ -932,6 +936,17 @@ struct spa_bt_backend *backend_hsphfpd_new(struct spa_bt_monitor *monitor,
 		uint32_t n_support);
 #else
 #define backend_hsphfpd_new	dummy_backend_new
+#endif
+
+#ifdef HAVE_BLUEZ_5_BACKEND_BLUEZ_TELEPHONY
+struct spa_bt_backend *backend_bluez_telephony_new(struct spa_bt_monitor *monitor,
+		void *dbus_connection,
+		const struct spa_dict *info,
+		const struct spa_bt_quirks *quirks,
+		const struct spa_support *support,
+		uint32_t n_support);
+#else
+#define backend_bluez_telephony_new	dummy_backend_new
 #endif
 
 #ifdef __cplusplus

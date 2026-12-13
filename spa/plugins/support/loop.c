@@ -342,7 +342,7 @@ static void flush_queues(struct impl *impl, uint32_t max_items)
 		struct invoke_item *citem, *item = NULL;
 		uint32_t cindex, index;
 		spa_invoke_func_t func;
-		bool block;
+		bool block, recursed;
 		uint32_t i, n_queues;
 
 		n_queues = SPA_ATOMIC_LOAD(impl->n_queues);
@@ -373,19 +373,21 @@ static void flush_queues(struct impl *impl, uint32_t max_items)
 		 * read index before we call the function because then the item
 		 * might get overwritten. */
 		func = spa_steal_ptr(item->func);
+		/* a recursive flush skips the item, but it must not ack it
+		 * while the function is still running, we ack it below */
+		block = spa_exchange(item->block, false);
 		if (func) {
 			item->res = func(&impl->loop, true, item->seq, item->data,
 				item->size, item->user_data);
 		}
 
 		/* if this function did a recursive invoke, it now flushed the
-		 * ringbuffer and we can exit */
-		if (flush_count != SPA_ATOMIC_LOAD(impl->flush_count))
-			break;
-
-		index += item->item_size;
-		block = item->block;
-		spa_ringbuffer_read_update(&queue->buffer, index);
+		 * ringbuffer and we can exit after the ack */
+		recursed = flush_count != SPA_ATOMIC_LOAD(impl->flush_count);
+		if (!recursed) {
+			index += item->item_size;
+			spa_ringbuffer_read_update(&queue->buffer, index);
+		}
 
 		if (block && queue->ack_fd != -1) {
 			if ((res = spa_system_eventfd_write(impl->system, queue->ack_fd, 1)) < 0)
@@ -393,6 +395,9 @@ static void flush_queues(struct impl *impl, uint32_t max_items)
 						queue, queue->ack_fd, spa_strerror(res));
 		}
 		n_items++;
+
+		if (recursed)
+			break;
 	}
 }
 

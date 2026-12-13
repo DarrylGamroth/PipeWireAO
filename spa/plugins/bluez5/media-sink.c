@@ -71,6 +71,8 @@ struct buffer {
 	uint32_t flags;
 	struct spa_buffer *buf;
 	struct spa_meta_header *h;
+	uint64_t asha_samples;
+	bool asha_positioned;
 	struct spa_list link;
 };
 
@@ -117,6 +119,9 @@ struct port {
 /* Catch-up allowance and per-callback burst are independent of packet expiry. */
 #define ASHA_MAX_BACKLOG        5
 #define ASHA_MAX_BURST          3
+#define ASHA_MAX_IN_FLIGHT      3
+/* Age after which the other side's completion feedback is not combined. */
+#define ASHA_FEEDBACK_FRESH     (3 * SPA_NSEC_PER_SEC)
 
 struct spa_bt_asha {
 	struct {
@@ -125,6 +130,9 @@ struct spa_bt_asha {
 		double samples[50];
 		unsigned int count;
 		bool active;
+		/* Last median completion latency, shared with the peer. */
+		double value;
+		uint64_t value_time;
 	} feedback;
 	struct spa_source flush_source;
 	struct spa_source timer_source;
@@ -133,11 +141,29 @@ struct spa_bt_asha {
 	uint8_t buf[512];
 
 	uint64_t ref_t0;
+	uint64_t packet_samples;
+	uint64_t input_samples;
+	uint64_t graph_position;
+	uint64_t graph_duration;
+	uint32_t graph_rate;
+	uint32_t graph_rate_num;
+	uint32_t graph_id;
+	bool graph_initialized;
+	int64_t source_start;
+	int64_t source_origin;
+	uint32_t source_clock;
+	bool source_initialized;
+	bool source_epoch_valid;
+	/* Started after the other side: the first packet carries the seqnum of
+	 * its position on the shared source timeline, not necessarily 0. */
+	bool joined;
+	bool first_packet_pending;
 	uint64_t next_time;
 
 	uint64_t blocked_since;
 	uint64_t packet_blocked_at;
 	uint8_t tx_seq;
+	uint64_t packet_time;
 	/* Catch-up opportunities, not a retry count or measured PCM queue depth. */
 	uint8_t backlog;
 
@@ -252,20 +278,24 @@ static struct spa_list asha_sinks = SPA_LIST_INIT(&asha_sinks);
 
 static void drop_frames(struct impl *this, uint32_t req);
 static uint64_t get_reference_time(struct impl *this, uint64_t *duration_ns_ret);
+static uint64_t asha_seqnum(struct impl *this);
 
-static struct impl *find_other_asha(struct impl *this)
+/* The other side of the set, if it is currently streaming. */
+static struct impl *asha_active_peer(struct impl *this)
 {
 	struct impl *other;
 
+	if (this->transport == NULL)
+		return NULL;
 	spa_list_for_each(other, &asha_sinks, asha_link) {
-		if (this == other)
+		if (this == other || other->transport == NULL || other->asha == NULL)
 			continue;
-
-		if (this->transport->hisyncid == other->transport->hisyncid) {
-			return other;
-		}
+		if (this->transport->hisyncid != other->transport->hisyncid)
+			continue;
+		if (!other->transport_started || other->asha->stalled)
+			continue;
+		return other;
 	}
-
 	return NULL;
 }
 
@@ -397,15 +427,11 @@ static int set_asha_timer(struct impl *this, struct impl *other)
 	if (other) {
 		/* Try to line up our timer with the other side, and drop samples so we're sending
 		 * the same sample position on both sides */
-		uint64_t other_samples = (get_reference_time(other, NULL) - other->asha->ref_t0) *
-			this->port.current_format.info.raw.rate / SPA_NSEC_PER_SEC;
-
-		if (other->asha->next_time < this->process_time) {
+		bool peer_scheduled = other->asha->next_time >= this->process_time;
+		if (!peer_scheduled) {
 			/* Other side has not yet been scheduled in this graph cycle, we expect
 			 * there might be one packet left from the previous cycle at most */
 			time = other->asha->next_time + ASHA_CONN_INTERVAL;
-			other_samples += ASHA_CONN_INTERVAL *
-				this->port.current_format.info.raw.rate / SPA_NSEC_PER_SEC;
 		} else {
 			/* Other side has set up its next cycle, catch up */
 			time = other->asha->next_time;
@@ -413,7 +439,32 @@ static int set_asha_timer(struct impl *this, struct impl *other)
 
 		/* Since the quantum and packet size aren't correlated, drop any samples from this
 		 * cycle that might have been used to send a packet starting in the previous cycle */
-		drop_frames(this, other_samples % this->process_duration);
+		if (this->asha->source_initialized && other->asha->source_initialized &&
+				this->asha->source_clock == other->asha->source_clock) {
+			uint64_t packet_samples = this->block_size / this->port.frame_size;
+			int64_t samples;
+			this->asha->source_origin = other->asha->source_origin;
+			this->asha->source_epoch_valid = other->asha->source_epoch_valid;
+			/* Start with the seqnum of our position on the shared timeline
+			 * instead of waiting for it to wrap to 0, which left this side
+			 * silent for up to 256 packets (5.12 s). Devices accept a
+			 * non-zero first seqnum and play it in sync with the other side. */
+			this->asha->joined = this->asha->source_epoch_valid;
+			samples = this->asha->source_start - this->asha->source_origin;
+			if (samples >= 0)
+				drop_frames(this, (packet_samples - samples % packet_samples) % packet_samples);
+		} else {
+			uint64_t other_time = get_reference_time(other, NULL);
+			uint64_t rate = this->port.current_format.info.raw.rate;
+			uint64_t elapsed = other_time > other->asha->ref_t0 ?
+				other_time - other->asha->ref_t0 : 0;
+			uint64_t other_samples = elapsed * rate / SPA_NSEC_PER_SEC;
+
+			if (!peer_scheduled)
+				other_samples += ASHA_CONN_INTERVAL * rate / SPA_NSEC_PER_SEC;
+			this->asha->source_epoch_valid = false;
+			drop_frames(this, other_samples % this->process_duration);
+		}
 	} else {
 		time = this->process_time;
 	}
@@ -896,6 +947,8 @@ static int encode_buffer(struct impl *this, const void *data, uint32_t size)
 	if (processed < 0)
 		return processed;
 
+	if (this->asha && this->block_count == 0)
+		this->asha->packet_samples = this->sample_count;
 	this->sample_count += processed / port->frame_size;
 	this->block_count += processed / this->block_size;
 	this->buffer_used += out_encoded;
@@ -1007,7 +1060,6 @@ static int flush_data(struct impl *this, uint64_t now_time)
 
 	if (this->transport->iso_io && !this->iso_pending)
 		return 0;
-
 	total_frames = 0;
 again:
 	written = 0;
@@ -1058,6 +1110,25 @@ again:
 		l0 = SPA_MIN(n_bytes, d[0].maxsize - offs);
 		l1 = n_bytes - l0;
 
+		if (is_asha && b->asha_positioned) {
+			uint64_t samples = b->asha_samples + port->ready_offset / port->frame_size;
+			if (samples != this->sample_count + this->tmp_buffer_used / port->frame_size) {
+				/* A graph gap cannot complete a packet with old partial PCM. */
+				this->tmp_buffer_used = 0;
+				this->sample_count = samples;
+				if (this->asha->source_epoch_valid) {
+					int64_t position = this->asha->source_start -
+						this->asha->source_origin + (int64_t)samples;
+					uint32_t packet = this->block_size / port->frame_size;
+					uint32_t skip = position < 0 ? packet :
+						(packet - position % packet) % packet;
+					if (skip) {
+						drop_frames(this, skip);
+						continue;
+					}
+				}
+			}
+		}
 		written = add_data(this, src + offs, l0);
 		if (written > 0 && l1 > 0)
 			written += add_data(this, src, l1);
@@ -1144,6 +1215,17 @@ again:
 			 * the connection.
 			 */
 			memcpy(asha->buf, this->buffer, this->buffer_used);
+			asha->packet_time = get_reference_time(this, NULL);
+			/* Discarded source frames must leave gaps in the wire sequence. */
+			asha->tx_seq = asha_seqnum(this);
+			if (asha->first_packet_pending && asha->source_epoch_valid &&
+					!asha->joined && asha->tx_seq != 0) {
+				/* The graph skipped frame zero before the first packet could be sent. */
+				reset_buffer(this);
+				asha_signal_stall(this);
+				return 0;
+			}
+			asha->buf[0] = asha->tx_seq;
 			asha->flush_pending = true;
 			asha->packet_blocked = false;
 			reset_buffer(this);
@@ -1514,17 +1596,19 @@ static void media_on_timeout(struct spa_source *source)
 
 static uint64_t asha_seqnum(struct impl *this)
 {
+	struct spa_bt_asha *asha = this->asha;
+	uint64_t samples = asha->packet_samples;
+	uint64_t packet_samples = this->block_size / this->port.frame_size;
 	uint64_t tn = get_reference_time(this, NULL);
-	uint64_t dt = tn - this->asha->ref_t0;
-	uint64_t num_packets = (dt + ASHA_CONN_INTERVAL / 2) / ASHA_CONN_INTERVAL;
 
-	spa_log_trace(this->log, "%" PRIu64 " - %" PRIu64 " / 20ms = %"PRIu64,
-			tn, this->asha->ref_t0, num_packets);
+	if (asha->source_initialized && asha->source_epoch_valid) {
+		int64_t position = asha->source_start - asha->source_origin + (int64_t)samples;
+		return position < 0 ? 0 : (position / packet_samples) % 256;
+	}
 
-	if (this->asha->ref_t0 > tn)
-		return 0;
-
-	return num_packets % 256;
+	/* No common source clock: retain reference-time synchronization. */
+	return tn < asha->ref_t0 ? 0 :
+		((tn - asha->ref_t0 + ASHA_CONN_INTERVAL / 2) / ASHA_CONN_INTERVAL) % 256;
 }
 
 /* Completion timing is a link-clock proxy, not receiver buffer occupancy.
@@ -1533,15 +1617,37 @@ static uint64_t asha_seqnum(struct impl *this)
  * pressure as a clock measurement. */
 static void asha_reset_rate(struct impl *this)
 {
+	struct impl *peer = asha_active_peer(this);
+
 	spa_zero(this->asha->feedback);
-	spa_bt_rate_control_init(&this->port.ratectl, 0);
+	/* Keep running at the set's rate rather than at nominal: a rate
+	 * difference between the two sides shifts their audio against each
+	 * other. */
+	if (peer && peer->asha->feedback.active)
+		this->port.ratectl = peer->port.ratectl;
+	else
+		spa_bt_rate_control_init(&this->port.ratectl, 0);
 	setup_matching(this);
+}
+
+/* The peer whose feedback can be combined with ours, if any. */
+static struct impl *asha_feedback_peer(struct impl *this, uint64_t now)
+{
+	struct impl *peer = asha_active_peer(this);
+
+	if (peer == NULL || !peer->asha->feedback.active ||
+			peer->asha->feedback.value_time == 0 ||
+			now < peer->asha->feedback.value_time ||
+			now - peer->asha->feedback.value_time > ASHA_FEEDBACK_FRESH)
+		return NULL;
+	return peer;
 }
 
 static void asha_update_rate(struct impl *this, uint64_t now, int64_t realtime)
 {
 	struct spa_bt_asha *asha = this->asha;
 	struct spa_bt_latency *lat = &this->tx_latency;
+	struct impl *peer;
 	double value, duration;
 	unsigned int i, j;
 	int64_t elapsed, wall_elapsed;
@@ -1590,26 +1696,56 @@ static void asha_update_rate(struct impl *this, uint64_t now, int64_t realtime)
 		asha->feedback.samples[j] = value;
 	}
 	value = (asha->feedback.samples[24] + asha->feedback.samples[25]) / 2;
+	asha->feedback.value = value;
+	asha->feedback.value_time = now;
+
+	/*
+	 * The sequence number comes from the frames this side's resampler
+	 * produced, so if the two sides of a set run different corrections the
+	 * same seqnum carries different audio on each side, and the offset grows
+	 * with the integral of the difference. Both links run on the same
+	 * controller clock, so the set needs one rate: one side (the one whose
+	 * impl has the lower pointer; any fixed order will do) runs the
+	 * controller on the mean of both medians and hands its state to the
+	 * other side. If either side's feedback is missing, the other one
+	 * carries on alone.
+	 */
+	peer = asha_feedback_peer(this, now);
+	if (peer && peer < this) {
+		this->port.ratectl = peer->port.ratectl;
+		asha->feedback.active = true;
+		setup_matching(this);
+		return;
+	}
+	if (peer)
+		value = (value + peer->asha->feedback.value) / 2;
 	if (!asha->feedback.active) {
-		spa_bt_rate_control_init(&this->port.ratectl, value);
+		if (peer)
+			this->port.ratectl = peer->port.ratectl;
+		else
+			spa_bt_rate_control_init(&this->port.ratectl, value);
 		asha->feedback.active = true;
 	}
 	spa_bt_rate_control_update(&this->port.ratectl, value, ASHA_CONN_INTERVAL / 2,
 			duration, 5 * SPA_NSEC_PER_SEC, 0.0002);
 	setup_matching(this);
-	spa_log_debug(this->log, "%p: ASHA clock feedback median:%.3f ms correction:%+.3f ppm",
-			this, value / SPA_NSEC_PER_MSEC, (this->port.ratectl.corr - 1) * 1e6);
+	if (peer) {
+		peer->port.ratectl = this->port.ratectl;
+		setup_matching(peer);
+	}
+	spa_log_debug(this->log, "%p: ASHA clock feedback median:%.3f ms correction:%+.3f ppm%s",
+			this, value / SPA_NSEC_PER_MSEC, (this->port.ratectl.corr - 1) * 1e6,
+			peer ? " (set)" : "");
 }
 
-static void media_asha_flush_timeout(struct spa_source *source)
+static void media_asha_flush(struct impl *this, bool retry)
 {
-	struct impl *this = source->data;
 	struct port *port = &this->port;
 	struct spa_bt_asha *asha = this->asha;
 	const char *address;
 	struct timespec ts;
 	int res, written;
-	int sends = 0;
+	int sends = 0, drops = 0;
 	uint64_t exp, now;
 	if (this->transport == NULL || !this->transport_started || asha->stalled) {
 		set_asha_timeout(this, 0);
@@ -1617,7 +1753,7 @@ static void media_asha_flush_timeout(struct spa_source *source)
 	}
 	address = this->transport->device->address;
 
-	if (this->started) {
+	if (!retry && this->started) {
 		if ((res = spa_system_timerfd_read(this->data_system, asha->timerfd, &exp)) < 0) {
 			if (res != -EAGAIN)
 				spa_log_warn(this->log, "error reading ASHA timerfd: %s",
@@ -1632,7 +1768,18 @@ static void media_asha_flush_timeout(struct spa_source *source)
 	spa_system_clock_gettime(this->data_system, CLOCK_REALTIME, &ts);
 	asha_update_rate(this, now, SPA_TIMESPEC_TO_NSEC(&ts));
 
-	asha->next_time += (uint64_t)(ASHA_CONN_INTERVAL * port->ratectl.corr);
+	if (retry) {
+		/* A completion opens room for a frame whose send slot already passed.
+		 * Do not wait another interval or consume a future periodic slot. */
+		if (!asha->flush_pending || !asha->packet_blocked)
+			goto skip_flush;
+	} else {
+		if (now < asha->next_time)
+			goto skip_flush;
+		asha->next_time += (uint64_t)(ASHA_CONN_INTERVAL * port->ratectl.corr);
+		if (asha->next_time <= now)
+			asha->next_time = now + (uint64_t)(ASHA_CONN_INTERVAL * port->ratectl.corr);
+	}
 
 	/* Use this send slot if a complete frame became available since the last one. */
 	if (!asha->flush_pending) {
@@ -1645,25 +1792,41 @@ static void media_asha_flush_timeout(struct spa_source *source)
 	}
 
 	while (asha->flush_pending && sends < ASHA_MAX_BURST) {
-		/* A later packet must not inherit an earlier packet's retry limit.
-		 * Check before send too: a late dispatch must not send an expired hold
-		 * merely because socket credits became available in the meantime.
+		/* Bound represented PCM age as well as time held after EAGAIN.
+		 * Check before send: newly available credits cannot make stale audio
+		 * current again. Keep the continuous-stall deadline across discards.
 		 */
-		if (asha->packet_blocked && now >= asha->packet_blocked_at &&
-				now - asha->packet_blocked_at >= ASHA_PACKET_HOLD_TIMEOUT) {
+		if ((now >= asha->packet_time &&
+				now - asha->packet_time >= ASHA_PACKET_HOLD_TIMEOUT) ||
+				(asha->packet_blocked && now >= asha->packet_blocked_at &&
+				 now - asha->packet_blocked_at >= ASHA_PACKET_HOLD_TIMEOUT)) {
 			asha->flush_pending = false;
 			asha->packet_blocked = false;
 			asha->backlog = 0;
 			/* Discard is not progress; retain the continuous-stall deadline. */
-			asha_check_blocked(this, now);
+			if (asha->blocked)
+				asha_check_blocked(this, now);
 			spa_log_warn(this->log, "%p: ASHA staged packet expired; dropping seqnum %u for %s",
 					this, asha->tx_seq, address);
-			goto skip_flush;
+			if (asha->first_packet_pending)
+				asha_signal_stall(this);
+			if (asha->stalled || ++drops >= ASHA_MAX_BURST)
+				goto skip_flush;
+			flush_data(this, now);
+			continue;
 		}
-		asha->buf[0] = asha->tx_seq;
+		if (now < asha->packet_time)
+			goto skip_flush;
 		spa_system_clock_gettime(this->data_system, CLOCK_REALTIME, &ts);
-		written = spa_bt_send(asha->flush_source.fd, asha->buf,
-				ASHA_ENCODED_PKT_SZ, &this->tx_latency, SPA_TIMESPEC_TO_NSEC(&ts));
+		/* SO_SNDBUF does not bound packets already owned by the controller.
+		 * Keep at most three frames awaiting completion on either side. */
+		if (this->tx_latency.enabled && this->tx_latency.queue >= ASHA_MAX_IN_FLIGHT) {
+			errno = EAGAIN;
+			written = -1;
+		} else {
+			written = spa_bt_send(asha->flush_source.fd, asha->buf,
+					ASHA_ENCODED_PKT_SZ, &this->tx_latency, SPA_TIMESPEC_TO_NSEC(&ts));
+		}
 		/*
 		 * For ASHA, when we are out of LE credits and cannot write to
 		 * the socket, return value of `send` will be -EAGAIN.
@@ -1695,8 +1858,11 @@ static void media_asha_flush_timeout(struct spa_source *source)
 		}
 
 		if (written == ASHA_ENCODED_PKT_SZ) {
+			if (asha->first_packet_pending && asha->joined)
+				spa_log_info(this->log, "%p: ASHA %s joined the running set at seqnum %u",
+						this, address, asha->tx_seq);
 			asha->flush_pending = false;
-			asha->tx_seq++;
+			asha->first_packet_pending = false;
 			if (sends > 0 && asha->backlog > 0)
 				asha->backlog--;
 			asha->blocked = false;
@@ -1715,7 +1881,7 @@ static void media_asha_flush_timeout(struct spa_source *source)
 		flush_data(this, now);
 		sends++;
 
-		if (asha->backlog == 0)
+		if (retry || asha->backlog == 0)
 			break;
 	}
 
@@ -1723,6 +1889,11 @@ skip_flush:
 	set_asha_timeout(this, asha->stalled ? 0 : asha->next_time);
 }
 
+
+static void media_asha_flush_timeout(struct spa_source *source)
+{
+	media_asha_flush(source->data, false);
+}
 
 static void media_asha_cb(struct spa_source *source)
 {
@@ -1743,6 +1914,8 @@ static void media_asha_cb(struct spa_source *source)
 				len == sizeof(error) && error == 0) {
 			spa_system_clock_gettime(this->data_system, CLOCK_MONOTONIC, &mono);
 			asha_update_rate(this, SPA_TIMESPEC_TO_NSEC(&mono), SPA_TIMESPEC_TO_NSEC(&real));
+			if (this->tx_latency.queue < ASHA_MAX_IN_FLIGHT)
+				media_asha_flush(this, true);
 			return;
 		}
 	}
@@ -1771,6 +1944,13 @@ static int do_start_transport(struct spa_loop *loop, bool async, uint32_t seq,
 		__atomic_store_n(&this->asha_stall_generation, 0, __ATOMIC_RELEASE);
 		asha->flush_pending = false;
 		asha->set_timer = false;
+		asha->ref_t0 = 0;
+		asha->graph_initialized = false;
+		asha->input_samples = 0;
+		asha->source_initialized = false;
+		asha->source_epoch_valid = false;
+		asha->joined = false;
+		asha->first_packet_pending = true;
 		asha_reset_rate(this);
 		asha->backlog = 0;
 		asha->blocked = false;
@@ -2606,6 +2786,98 @@ static int impl_node_port_reuse_buffer(void *object, uint32_t port_id, uint32_t 
 	return -ENOTSUP;
 }
 
+static int64_t asha_graph_sample(const struct impl *this,
+		const struct spa_io_clock *clock, uint32_t frames)
+{
+	int64_t sample = (clock->position + clock->duration) * clock->rate.num *
+		this->port.current_format.info.raw.rate / clock->rate.denom;
+
+	sample -= frames;
+	if (this->port.rate_match)
+		sample -= this->port.rate_match->delay;
+	return sample;
+}
+
+static void asha_rebase_graph(struct impl *this, const struct spa_io_clock *clock,
+		uint32_t frames)
+{
+	struct spa_bt_asha *asha = this->asha;
+	int64_t start = asha_graph_sample(this, clock, frames) - (int64_t)asha->input_samples;
+
+	/* Keep the running ear's sample-to-sequence mapping on the new graph. */
+	asha->source_origin += start - asha->source_start;
+	asha->source_start = start;
+	asha->source_clock = clock->id;
+	asha->graph_initialized = false;
+
+	drop_frames(this, UINT32_MAX);
+	this->tmp_buffer_used = 0;
+	asha->flush_pending = false;
+	asha->packet_blocked = false;
+	asha->backlog = 0;
+	reset_buffer(this);
+	spa_log_debug(this->log, "%p: ASHA graph handover; keeping transport active", this);
+}
+
+static bool asha_queue_buffer(struct impl *this, struct buffer *buffer, uint32_t frames)
+{
+	struct spa_bt_asha *asha = this->asha;
+	const struct spa_io_clock *clock = this->position ? &this->position->clock : NULL;
+	bool positioned = clock && clock->rate.num && clock->rate.denom;
+
+	if (asha->stalled)
+		return false;
+	if (asha->graph_initialized) {
+		if (!positioned || clock->rate.denom != asha->graph_rate ||
+				clock->rate.num != asha->graph_rate_num)
+			goto recover;
+		if (clock->id != asha->graph_id || clock->position < asha->graph_position) {
+			if (!asha->source_epoch_valid || asha->first_packet_pending ||
+					asha_active_peer(this) != NULL)
+				goto recover;
+			asha_rebase_graph(this, clock, frames);
+		}
+	}
+	if (positioned) {
+		uint64_t expected = asha->graph_position + asha->graph_duration;
+
+		if (!asha->source_initialized) {
+			int64_t start;
+			if (asha->input_samples || asha->set_timer)
+				goto recover;
+			start = asha_graph_sample(this, clock, frames);
+			asha->source_start = asha->source_origin = start;
+			asha->source_clock = clock->id;
+			asha->source_initialized = true;
+			asha->source_epoch_valid = true;
+		}
+
+		if (asha->graph_initialized && clock->position > expected) {
+			/* Missing graph cycles represent missing source, not timer jitter. */
+			uint64_t scale = (uint64_t)clock->rate.num * this->port.current_format.info.raw.rate;
+			asha->input_samples += clock->position * scale / clock->rate.denom -
+				expected * scale / clock->rate.denom;
+		}
+		asha->graph_position = clock->position;
+		asha->graph_duration = clock->duration;
+		asha->graph_id = clock->id;
+		asha->graph_rate = clock->rate.denom;
+		asha->graph_rate_num = clock->rate.num;
+		asha->graph_initialized = true;
+	}
+	buffer->asha_samples = asha->input_samples;
+	buffer->asha_positioned = true;
+	asha->input_samples += frames;
+	return true;
+
+recover:
+	asha->source_epoch_valid = false;
+	asha->flush_pending = false;
+	spa_log_debug(this->log, "%p: ASHA graph clock changed; requesting transport recovery", this);
+	asha_signal_stall(this);
+	return false;
+}
+
 static int impl_node_process(void *object)
 {
 	struct impl *this = object;
@@ -2632,6 +2904,10 @@ static int impl_node_process(void *object)
 		return SPA_STATUS_HAVE_DATA;
 	}
 
+	if (this->asha && this->asha->stalled) {
+		io->status = -EPIPE;
+		return SPA_STATUS_STOPPED;
+	}
 	if (io->status == SPA_STATUS_HAVE_DATA && io->buffer_id < port->n_buffers) {
 		struct buffer *b = &port->buffers[io->buffer_id];
 		struct spa_data *d = b->buf->datas;
@@ -2644,6 +2920,10 @@ static int impl_node_process(void *object)
 		}
 
 		frames = d ? d[0].chunk->size / port->frame_size : 0;
+		if (this->asha && !asha_queue_buffer(this, b, frames)) {
+			io->status = -EPIPE;
+			return SPA_STATUS_STOPPED;
+		}
 		spa_log_trace(this->log, "%p: queue buffer %u frames:%u", this, io->buffer_id, frames);
 
 		spa_list_append(&port->ready, &b->link);
@@ -2685,10 +2965,10 @@ static int impl_node_process(void *object)
 	media_iso_rate_match(this);
 
 	if (this->codec->kind == MEDIA_CODEC_ASHA && !this->asha->set_timer) {
-		struct impl *other = find_other_asha(this);
+		struct impl *other = asha_active_peer(this);
 		if (other && other->asha->ref_t0 != 0) {
 			this->asha->ref_t0 = other->asha->ref_t0;
-			this->seqnum = asha_seqnum(this);
+			this->seqnum = 0;
 			set_asha_timer(this, other);
 		} else {
 			this->asha->ref_t0 = get_reference_time(this, NULL);

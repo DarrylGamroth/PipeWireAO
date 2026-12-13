@@ -49,6 +49,102 @@ using namespace libcamera;
 
 namespace {
 
+struct format_info {
+	libcamera::PixelFormat pix;
+	spa_video_format format;
+	spa_media_type media_type;
+	spa_media_subtype media_subtype;
+
+	[[nodiscard]]
+	static const format_info *find(const libcamera::PixelFormat& pix);
+
+	[[nodiscard]]
+	static const format_info *find(uint32_t type,
+				       uint32_t subtype,
+				       uint32_t format);
+};
+
+struct stream_format {
+	const format_info *info = nullptr;
+	libcamera::Size size;
+	std::optional<libcamera::ColorSpace> color_space;
+
+	[[nodiscard]]
+	static std::optional<stream_format> from(const spa_video_info& format)
+	{
+		spa_video_format video_format = SPA_VIDEO_FORMAT_ENCODED;
+		const spa_rectangle *size = nullptr;
+
+		switch (format.media_subtype) {
+		case SPA_MEDIA_SUBTYPE_raw:
+			video_format = format.info.raw.format;
+			size = &format.info.raw.size;
+			break;
+		case SPA_MEDIA_SUBTYPE_mjpg:
+		case SPA_MEDIA_SUBTYPE_jpeg:
+			video_format = SPA_VIDEO_FORMAT_ENCODED;
+			size = &format.info.mjpg.size;
+			break;
+		case SPA_MEDIA_SUBTYPE_h264:
+			video_format = SPA_VIDEO_FORMAT_ENCODED;
+			size = &format.info.h264.size;
+			break;
+		default:
+			return {};
+		}
+
+		const auto *info = format_info::find(format.media_type, format.media_subtype, video_format);
+		if (!info)
+			return {};
+
+		return {{
+			.info = info,
+			.size = { size->width, size->height },
+			/*
+			 * `SPA_PARAM_EnumFormat` does not advertise color space at the moment,
+			 * so ignore it when parsing the spa-side format.
+			 */
+			.color_space = {},
+		}};
+	}
+
+	[[nodiscard]]
+	static std::optional<stream_format> from(const libcamera::StreamConfiguration& cfg)
+	{
+		const auto *info = format_info::find(cfg.pixelFormat);
+		if (!info)
+			return {};
+
+		return {{
+			.info = info,
+			.size = cfg.size,
+			.color_space = cfg.colorSpace,
+		}};
+	}
+
+	[[nodiscard]]
+	bool transparently_adjustable_to(const stream_format& other) const
+	{
+		if (info != other.info)
+			return false;
+		if (size != other.size)
+			return false;
+		if (color_space && *color_space != other.color_space)
+			return false;
+
+		return true;
+	}
+};
+
+struct stream_params {
+	stream_format format;
+	libcamera::Stream *stream = nullptr;
+	uint32_t stride = 0;
+	uint32_t frame_size = 0;
+	uint32_t n_buffers = 0;
+	uint32_t n_planes = 0;
+};
+
 #define MAX_BUFFERS	32
 #define MASK_BUFFERS	31
 
@@ -66,11 +162,7 @@ struct buffer {
 struct port {
 	struct impl *impl;
 
-	std::optional<spa_video_info> current_format;
-
-	StreamConfiguration streamConfig;
-
-	uint32_t buffers_blocks = 1;
+	std::optional<stream_params> current_format;
 
 	struct buffer buffers[MAX_BUFFERS];
 	uint32_t n_buffers = 0;
@@ -111,6 +203,26 @@ struct port {
 		info.flags = SPA_PORT_FLAG_LIVE | SPA_PORT_FLAG_PHYSICAL | SPA_PORT_FLAG_TERMINAL;
 		info.params = params;
 		info.n_params = N_PORT_PARAMS;
+	}
+
+	void clear_buffers()
+	{
+		for (std::size_t i = 0; i < n_buffers; i++) {
+			buffer *b = &buffers[i];
+			spa_buffer *sb = b->outbuf;
+
+			for (std::size_t j = 0; j < sb->n_datas; j++) {
+				auto *d = &sb->datas[j];
+
+				d->type = SPA_ID_INVALID;
+				d->data = nullptr;
+				d->fd = -1;
+			}
+
+			*b = {};
+		}
+
+		n_buffers = 0;
 	}
 };
 
@@ -216,6 +328,20 @@ struct impl {
 		ctrls.clear();
 		return 0;
 	}
+
+	void clear_format()
+	{
+		requestPool.clear();
+
+		for (auto& p : out_ports) {
+			if (!p.current_format)
+				continue;
+
+			p.clear_buffers();
+			std::ignore = allocator.free(p.current_format->stream);
+			p.current_format.reset();
+		}
+	}
 };
 
 #define CHECK_PORT(impl,direction,port_id)  ((direction) == SPA_DIRECTION_OUTPUT && (port_id) == 0)
@@ -299,12 +425,6 @@ int spa_libcamera_buffer_recycle(struct impl *impl, struct port *port, uint32_t 
 	return 0;
 }
 
-void freeBuffers(struct impl *impl, struct port *port)
-{
-	impl->requestPool.clear();
-	std::ignore = impl->allocator.free(port->streamConfig.stream());
-}
-
 [[nodiscard]]
 std::size_t count_unique_fds(std::span<const libcamera::FrameBuffer::Plane> planes)
 {
@@ -322,9 +442,8 @@ std::size_t count_unique_fds(std::span<const libcamera::FrameBuffer::Plane> plan
 	return c;
 }
 
-int allocBuffers(struct impl *impl, struct port *port, unsigned int count)
+int allocBuffers(struct impl *impl, libcamera::Stream *stream, uint32_t& n_planes)
 {
-	libcamera::Stream *stream = port->streamConfig.stream();
 	int res;
 
 	if (!impl->requestPool.empty())
@@ -334,12 +453,13 @@ int allocBuffers(struct impl *impl, struct port *port, unsigned int count)
 		return res;
 
 	const auto& bufs = impl->allocator.buffers(stream);
-	if (bufs.empty() || bufs.size() != count) {
+	const auto buffer_count = std::min<std::size_t>(MAX_BUFFERS, bufs.size());
+	if (buffer_count <= 0) {
 		res = -ENOBUFS;
 		goto err;
 	}
 
-	for (std::size_t i = 0; i < bufs.size(); i++) {
+	for (std::size_t i = 0; i < buffer_count; i++) {
 		std::unique_ptr<Request> request = impl->camera->createRequest(i);
 		if (!request) {
 			res = -ENOMEM;
@@ -358,51 +478,23 @@ int allocBuffers(struct impl *impl, struct port *port, unsigned int count)
 	 * video frame has to be addressed using more than one memory.
 	 * address. Therefore, need calculate the number of discontiguous
 	 * memory and allocate the specified amount of memory */
-	port->buffers_blocks = count_unique_fds(bufs.front()->planes());
-	if (port->buffers_blocks <= 0) {
+	n_planes = count_unique_fds(bufs.front()->planes());
+	if (n_planes <= 0) {
 		res = -ENOBUFS;
 		goto err;
 	}
 
-	return 0;
+	return buffer_count;
 
 err:
-	freeBuffers(impl, port);
+	impl->requestPool.clear();
+	impl->allocator.free(stream);
 
 	return res;
 }
 
-int spa_libcamera_clear_buffers(struct port *port)
-{
-	for (std::size_t i = 0; i < port->n_buffers; i++) {
-		buffer *b = &port->buffers[i];
-		spa_buffer *sb = b->outbuf;
-
-		for (std::size_t j = 0; j < sb->n_datas; j++) {
-			auto *d = &sb->datas[j];
-
-			d->type = SPA_ID_INVALID;
-			d->data = nullptr;
-			d->fd = -1;
-		}
-
-		*b = {};
-	}
-
-	port->n_buffers = 0;
-
-	return 0;
-}
-
-struct format_info {
-	PixelFormat pix;
-	spa_video_format format;
-	spa_media_type media_type;
-	spa_media_subtype media_subtype;
-};
-
 #define MAKE_FMT(pix,fmt,mt,mst) { pix, SPA_VIDEO_FORMAT_ ##fmt, SPA_MEDIA_TYPE_ ##mt, SPA_MEDIA_SUBTYPE_ ##mst }
-const struct format_info format_info[] = {
+constexpr format_info supported_formats[] = {
 	/* RGB formats */
 	MAKE_FMT(formats::R8, GRAY8, video, raw),
 	MAKE_FMT(formats::RGB565, RGB16, video, raw),
@@ -437,9 +529,9 @@ const struct format_info format_info[] = {
 #undef MAKE_FMT
 };
 
-const struct format_info *video_format_to_info(const PixelFormat &pix)
+const format_info *format_info::find(const libcamera::PixelFormat& pix)
 {
-	for (const auto& f : format_info) {
+	for (const auto& f : supported_formats) {
 		if (f.pix == pix)
 			return &f;
 	}
@@ -447,10 +539,9 @@ const struct format_info *video_format_to_info(const PixelFormat &pix)
 	return nullptr;
 }
 
-const struct format_info *find_format_info_by_media_type(
-	uint32_t type, uint32_t subtype, uint32_t format)
+const format_info *format_info::find(uint32_t type, uint32_t subtype, uint32_t format)
 {
-	for (const auto& f : format_info) {
+	for (const auto& f : supported_formats) {
 		if (f.media_type == type && f.media_subtype == subtype && f.format == format)
 			return &f;
 	}
@@ -557,7 +648,7 @@ next_fmt:
 	auto format = pixel_formats[port->fmt_index];
 	spa_log_debug(impl->log, "format: %s", format.toString().c_str());
 
-	const auto *info = video_format_to_info(format);
+	const auto *info = format_info::find(format);
 	if (info == nullptr) {
 		spa_log_debug(impl->log, "unknown format");
 		port->fmt_index++;
@@ -636,20 +727,6 @@ next_fmt:
 		spa_pod_builder_rectangle(&b, frameSize.width, frameSize.height);
 	}
 
-	if (streamConfig.colorSpace) {
-		auto colorimetry = color_space_to_colorimetry(*streamConfig.colorSpace);
-
-		spa_pod_builder_add(&b,
-				SPA_FORMAT_VIDEO_colorRange,
-				SPA_POD_Id(colorimetry.range),
-				SPA_FORMAT_VIDEO_colorMatrix,
-				SPA_POD_Id(colorimetry.matrix),
-				SPA_FORMAT_VIDEO_transferFunction,
-				SPA_POD_Id(colorimetry.transfer),
-				SPA_FORMAT_VIDEO_colorPrimaries,
-				SPA_POD_Id(colorimetry.primaries), 0);
-	}
-
 	const auto *fmt = reinterpret_cast<spa_pod *>(spa_pod_builder_pop(&b, &f[0]));
 	if (spa_pod_filter(&b, &result.param, fmt, filter) < 0)
 		goto next;
@@ -663,50 +740,49 @@ next_fmt:
 }
 
 int spa_libcamera_set_format(struct impl *impl, struct port *port,
-		struct spa_video_info *format, bool try_only)
+		struct spa_video_info *format, bool try_only, bool allow_adjust)
 {
-	const struct format_info *info = nullptr;
-	uint32_t video_format;
-	struct spa_rectangle *size = nullptr;
-	CameraConfiguration::Status validation;
 	int res;
 
-	switch (format->media_subtype) {
-	case SPA_MEDIA_SUBTYPE_raw:
-		video_format = format->info.raw.format;
-		size = &format->info.raw.size;
-		break;
-	case SPA_MEDIA_SUBTYPE_mjpg:
-	case SPA_MEDIA_SUBTYPE_jpeg:
-		video_format = SPA_VIDEO_FORMAT_ENCODED;
-		size = &format->info.mjpg.size;
-		break;
-	case SPA_MEDIA_SUBTYPE_h264:
-		video_format = SPA_VIDEO_FORMAT_ENCODED;
-		size = &format->info.h264.size;
-		break;
-	default:
-		video_format = SPA_VIDEO_FORMAT_ENCODED;
-		break;
-	}
-
-	info = find_format_info_by_media_type(format->media_type,
-					      format->media_subtype, video_format);
-	if (info == nullptr || size == nullptr) {
-		spa_log_error(impl->log, "unknown media type %d %d %d", format->media_type,
-			      format->media_subtype, video_format);
+	auto f = stream_format::from(*format);
+	if (!f)
 		return -EINVAL;
-	}
+
 	StreamConfiguration& streamConfig = impl->config->at(0);
 
-	streamConfig.pixelFormat = info->pix;
-	streamConfig.size.width = size->width;
-	streamConfig.size.height = size->height;
+	streamConfig.pixelFormat = f->info->pix;
+	streamConfig.size = f->size;
+	streamConfig.colorSpace = f->color_space;
 	streamConfig.bufferCount = 8;
 
-	validation = impl->config->validate();
-	if (validation == CameraConfiguration::Invalid)
+	switch (impl->config->validate()) {
+	case libcamera::CameraConfiguration::Status::Valid:
+		/*
+		 * E.g. if `colorSpace` is an empty optional, then
+		 * changes to that won't be reported as `Adjusted`,
+		 * so always check the actual format.
+		 */
+	case libcamera::CameraConfiguration::Status::Adjusted: {
+		/*
+		 * This rejects adjustments to unsupported pixel formats,
+		 * but such adjustment is not expected to happen because
+		 * only supported pixel formats are advertised.
+		 */
+		auto actual_format = stream_format::from(streamConfig);
+		if (!actual_format)
+			return -EINVAL;
+
+		if (!allow_adjust && !f->transparently_adjustable_to(*actual_format))
+			return -EINVAL;
+
+		*f = *actual_format;
+
+		break;
+	}
+	case libcamera::CameraConfiguration::Status::Invalid:
+	default:
 		return -EINVAL;
+	}
 
 	if (try_only)
 		return 0;
@@ -718,10 +794,11 @@ int spa_libcamera_set_format(struct impl *impl, struct port *port,
 	if (res != 0)
 		goto error;
 
-	port->streamConfig = impl->config->at(0);
-
-	if ((res = allocBuffers(impl, port, port->streamConfig.bufferCount)) < 0)
+	uint32_t n_planes;
+	if ((res = allocBuffers(impl, streamConfig.stream(), n_planes)) < 0)
 		goto error;
+
+	spa_assert(0 < res && std::size_t(res) <= std::size(port->buffers));
 
 	setup_initial_controls(impl->camera->controls(), impl->initial_controls);
 
@@ -731,6 +808,15 @@ int spa_libcamera_set_format(struct impl *impl, struct port *port,
 		SPA_PORT_FLAG_PHYSICAL |
 		SPA_PORT_FLAG_TERMINAL;
 	port->info.rate = {};
+
+	port->current_format = stream_params {
+		.format = *f,
+		.stream = streamConfig.stream(),
+		.stride = streamConfig.stride,
+		.frame_size = streamConfig.frameSize,
+		.n_buffers = uint32_t(res),
+		.n_planes = n_planes,
+	};
 
 	return 0;
 error:
@@ -1053,10 +1139,11 @@ void handle_completed_request(struct impl *impl, libcamera::Request *request)
 		return;
 	}
 
-	const FrameBuffer *buffer = request->findBuffer(port->streamConfig.stream());
+	auto *stream = port->current_format->stream;
+	const FrameBuffer *buffer = request->findBuffer(stream);
 	if (buffer == nullptr) {
 		spa_log_warn(impl->log, "%p: request %p[%" PRIu64 "] has no buffer for stream %p",
-				impl, request, request_id, port->streamConfig.stream());
+				impl, request, request_id, stream);
 		return;
 	}
 
@@ -1206,11 +1293,8 @@ spa_libcamera_alloc_buffers(struct impl *impl, struct port *port,
 	if (port->n_buffers > 0)
 		return -EIO;
 
-	Stream *stream = impl->config->at(0).stream();
-	const std::vector<std::unique_ptr<FrameBuffer>> &bufs =
-			impl->allocator.buffers(stream);
-
-	if (n_buffers > 0 && bufs.size() != n_buffers)
+	const auto& bufs = impl->allocator.buffers(port->current_format->stream);
+	if (n_buffers > 0 && port->current_format->n_buffers != n_buffers)
 		return -EINVAL;
 
 	const auto choose_memtype = [](uint32_t t) {
@@ -1225,7 +1309,7 @@ spa_libcamera_alloc_buffers(struct impl *impl, struct port *port,
 	for (uint32_t i = 0; i < n_buffers; i++) {
 		struct buffer *b;
 
-		if (buffers[i]->n_datas != port->buffers_blocks) {
+		if (buffers[i]->n_datas != port->current_format->n_planes) {
 			spa_log_error(impl->log, "invalid number of data planes");
 			return -EINVAL;
 		}
@@ -1264,7 +1348,7 @@ spa_libcamera_alloc_buffers(struct impl *impl, struct port *port,
 			d[j].fd = -1;
 			d[j].mapoffset = 0;
 			d[j].data = nullptr;
-			d[j].chunk->stride = port->streamConfig.stride;
+			d[j].chunk->stride = port->current_format->stride;
 			d[j].chunk->flags = 0;
 			/* Update parameters according to the plane information */
 			if (buffers[i]->n_datas < planes.size()) {
@@ -1404,32 +1488,31 @@ int port_get_format(struct impl *impl, struct port *port,
 	if (index > 0)
 		return 0;
 
+	const auto& format = port->current_format->format;
+	const spa_rectangle size = { format.size.width, format.size.height };
+
 	spa_pod_builder_push_object(builder, &f, SPA_TYPE_OBJECT_Format, SPA_PARAM_Format);
 	spa_pod_builder_add(builder,
-		SPA_FORMAT_mediaType,    SPA_POD_Id(port->current_format->media_type),
-		SPA_FORMAT_mediaSubtype, SPA_POD_Id(port->current_format->media_subtype),
+		SPA_FORMAT_mediaType,    SPA_POD_Id(format.info->media_type),
+		SPA_FORMAT_mediaSubtype, SPA_POD_Id(format.info->media_subtype),
+		SPA_FORMAT_VIDEO_size,   SPA_POD_Rectangle(&size),
 		0);
 
-	switch (port->current_format->media_subtype) {
-	case SPA_MEDIA_SUBTYPE_raw:
+	if (format.info->media_subtype == SPA_MEDIA_SUBTYPE_raw) {
 		spa_pod_builder_add(builder,
-			SPA_FORMAT_VIDEO_format,    SPA_POD_Id(port->current_format->info.raw.format),
-			SPA_FORMAT_VIDEO_size,      SPA_POD_Rectangle(&port->current_format->info.raw.size),
+			SPA_FORMAT_VIDEO_format, SPA_POD_Id(format.info->format),
 			0);
-		break;
-	case SPA_MEDIA_SUBTYPE_mjpg:
-	case SPA_MEDIA_SUBTYPE_jpeg:
+	}
+
+	if (format.color_space) {
+		auto colorimetry = color_space_to_colorimetry(*format.color_space);
+
 		spa_pod_builder_add(builder,
-			SPA_FORMAT_VIDEO_size,      SPA_POD_Rectangle(&port->current_format->info.mjpg.size),
+			SPA_FORMAT_VIDEO_colorRange, SPA_POD_Id(colorimetry.range),
+			SPA_FORMAT_VIDEO_colorMatrix, SPA_POD_Id(colorimetry.matrix),
+			SPA_FORMAT_VIDEO_transferFunction, SPA_POD_Id(colorimetry.transfer),
+			SPA_FORMAT_VIDEO_colorPrimaries, SPA_POD_Id(colorimetry.primaries),
 			0);
-		break;
-	case SPA_MEDIA_SUBTYPE_h264:
-		spa_pod_builder_add(builder,
-			SPA_FORMAT_VIDEO_size,      SPA_POD_Rectangle(&port->current_format->info.h264.size),
-			0);
-		break;
-	default:
-		return -EIO;
 	}
 
 	*param = spa_pod_builder_pop(builder, &f);
@@ -1739,17 +1822,12 @@ next:
 		if (result.index > 0)
 			return 0;
 
-		/* Get the number of buffers to be used from libcamera and send the same to pipewire
-		 * so that exact number of buffers are allocated
-		 */
-		uint32_t n_buffers = port->streamConfig.bufferCount;
-
 		param = spa_pod_builder_add_object(&b,
 			SPA_TYPE_OBJECT_ParamBuffers, id,
-			SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(n_buffers),
-			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(port->buffers_blocks),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_Int(port->streamConfig.frameSize),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(port->streamConfig.stride));
+			SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(port->current_format->n_buffers),
+			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(port->current_format->n_planes),
+			SPA_PARAM_BUFFERS_size,    SPA_POD_Int(port->current_format->frame_size),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(port->current_format->stride));
 		break;
 	}
 	case SPA_PARAM_Meta:
@@ -1822,12 +1900,11 @@ int port_set_format(struct impl *impl, struct port *port,
 		    uint32_t flags, const struct spa_pod *format)
 {
 	const bool try_only = SPA_FLAG_IS_SET(flags, SPA_NODE_PARAM_FLAG_TEST_ONLY);
+	const bool allow_adjust = SPA_FLAG_IS_SET(flags, SPA_NODE_PARAM_FLAG_NEAREST);
 
 	if (!try_only) {
 		spa_libcamera_stream_off(impl);
-		spa_libcamera_clear_buffers(port);
-		freeBuffers(impl, port);
-		port->current_format.reset();
+		impl->clear_format();
 	}
 
 	if (format == nullptr) {
@@ -1869,12 +1946,9 @@ int port_set_format(struct impl *impl, struct port *port,
 			return -EINVAL;
 		}
 
-		res = spa_libcamera_set_format(impl, port, &info, try_only);
+		res = spa_libcamera_set_format(impl, port, &info, try_only, allow_adjust);
 		if (res < 0)
 			return res;
-
-		if (!try_only)
-			port->current_format = info;
 	}
 
 	if (try_only)
@@ -1939,8 +2013,7 @@ int impl_node_port_use_buffers(void *object,
 
 	if (port->n_buffers) {
 		spa_libcamera_stream_off(impl);
-		if ((res = spa_libcamera_clear_buffers(port)) < 0)
-			return res;
+		port->clear_buffers();
 	}
 	if (n_buffers > 0 && !port->current_format)
 		return -EIO;

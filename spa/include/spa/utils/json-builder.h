@@ -153,9 +153,9 @@ SPA_API_JSON_BUILDER int spa_json_builder_encode_string(struct spa_json_builder 
 	return len-1;
 }
 
-SPA_API_JSON_BUILDER
-void spa_json_builder_add_simple(struct spa_json_builder *b, const char *key, int key_len,
-		char type, const char *val, int val_len)
+static inline
+void spa_json_builder_add_entry(struct spa_json_builder *b, const char *key, int key_len,
+		bool parsed_key, char type, const char *val, int val_len)
 {
 	bool indent = b->indent_off == 0 && (b->flags & SPA_JSON_BUILDER_FLAG_INDENT);
 	bool space = b->flags & SPA_JSON_BUILDER_FLAG_SPACE;
@@ -171,17 +171,15 @@ void spa_json_builder_add_simple(struct spa_json_builder *b, const char *key, in
 	if (type == 0) {
 		if (spa_json_is_container(val, val_len))
 			type = simple ? 'C' : 'S';
-		else if (val_len > 0 && (*val == '}'  || *val == ']'))
-			type = 'e';
 		else if (spa_json_is_null(val, val_len) ||
 			 spa_json_is_bool(val, val_len))
 			type = 'l';
-		else if (spa_json_is_string(val, val_len))
+		else if (spa_json_is_json_string(val, val_len) ||
+				(simple && (spa_json_is_simple_string(val, val_len))))
 			type = 's';
-		else if (spa_json_is_json_number(val, val_len))
-			type = 'd';
-		else if (simple && (spa_json_is_float(val, val_len) ||
-			 spa_json_is_int(val, val_len)))
+		else if (spa_json_is_json_number(val, val_len) ||
+				(simple && (spa_json_is_float(val, val_len) ||
+					    spa_json_is_int(val, val_len))))
 			type = 'd';
 		else
 			type = 'S';
@@ -197,7 +195,7 @@ void spa_json_builder_add_simple(struct spa_json_builder *b, const char *key, in
 			indent ? b->level : 0, "");
 	if (key) {
 		bool key_raw = force_raw || (simple && spa_json_make_simple_string(&key, &key_len)) ||
-			spa_json_is_string(key, key_len);
+				(parsed_key && spa_json_is_json_string(key, key_len));
 		spa_json_builder_encode_string(b, key_raw,
 				b->color[1], key, key_len, b->color[0]);
 		fprintf(b->f, "%s%s", b->key_sep, space ? " " : "");
@@ -235,6 +233,13 @@ void spa_json_builder_add_simple(struct spa_json_builder *b, const char *key, in
 	}
 	spa_json_builder_encode_string(b, raw, b->color[color], val, val_len, b->color[0]);
 	b->count++;
+}
+
+SPA_API_JSON_BUILDER
+void spa_json_builder_add_simple(struct spa_json_builder *b, const char *key, int key_len,
+		char type, const char *val, int val_len)
+{
+	spa_json_builder_add_entry(b, key, key_len, false, type, val, val_len);
 }
 
 SPA_API_JSON_BUILDER void spa_json_builder_object_push(struct spa_json_builder *b,
@@ -304,32 +309,38 @@ void spa_json_builder_object_stringf(struct spa_json_builder *b,
 	va_end(va);
 }
 
-SPA_API_JSON_BUILDER void spa_json_builder_object_value_iter(struct spa_json_builder *b,
-		struct spa_json *it, const char *key, int key_len, const char *val, int len)
+static inline void spa_json_builder_write_value(struct spa_json_builder *b,
+		struct spa_json *it, const char *key, int key_len,
+		bool parsed_key, const char *val, int len)
 {
 	struct spa_json sub;
 	if (spa_json_is_array(val, len)) {
-		spa_json_builder_add_simple(b, key, key_len, 'c', "[", 1);
+		spa_json_builder_add_entry(b, key, key_len, parsed_key, 'c', "[", 1);
 		spa_json_enter(it, &sub);
 		while ((len = spa_json_next(&sub, &val)) > 0)
-			spa_json_builder_object_value_iter(b, &sub, NULL, 0, val, len);
+			spa_json_builder_write_value(b, &sub, NULL, 0, false, val, len);
 		spa_json_builder_pop(b, "]");
 	}
 	else if (spa_json_is_object(val, len)) {
 		const char *k;
 		int kl;
-		spa_json_builder_add_simple(b, key, key_len, 'c', "{", 1);
+		spa_json_builder_add_entry(b, key, key_len, parsed_key, 'c', "{", 1);
 		spa_json_enter(it, &sub);
 		while ((kl = spa_json_next(&sub, &k)) > 0) {
 			if ((len = spa_json_next(&sub, &val)) < 0)
 				break;
-			spa_json_builder_object_value_iter(b, &sub, k, kl, val, len);
+			spa_json_builder_write_value(b, &sub, k, kl, true, val, len);
 		}
 		spa_json_builder_pop(b, "}");
 	}
 	else {
-		spa_json_builder_add_simple(b, key, key_len, 0, val, len);
+		spa_json_builder_add_entry(b, key, key_len, parsed_key, 0, val, len);
 	}
+}
+SPA_API_JSON_BUILDER void spa_json_builder_object_value_iter(struct spa_json_builder *b,
+		struct spa_json *it, const char *key, int key_len, const char *val, int len)
+{
+	spa_json_builder_write_value(b, it, key, key_len, false, val, len);
 }
 SPA_API_JSON_BUILDER void spa_json_builder_object_value_full(struct spa_json_builder *b,
 		bool recurse, const char *key, int key_len, const char *val, int val_len)

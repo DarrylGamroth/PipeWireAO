@@ -54,6 +54,7 @@ enum backend_selection {
 	BACKEND_HSPHFPD = 0,
 	BACKEND_OFONO = 1,
 	BACKEND_NATIVE = 2,
+	BACKEND_BLUEZ_TELEPHONY = 3,
 	BACKEND_NUM,
 };
 
@@ -959,6 +960,7 @@ exit_send:
 static void append_basic_variant_dict_entry(DBusMessageIter *dict, const char* key, int variant_type_int, const char* variant_type_str, void* variant);
 static void append_basic_array_variant_dict_entry(DBusMessageIter *dict, const char* key, const char* variant_type_str, const char* array_type_str, int array_type_int, void* data, int data_size);
 static struct spa_bt_remote_endpoint *remote_endpoint_find(struct spa_bt_monitor *monitor, const char *path);
+static void reselect_backend(struct spa_bt_monitor *monitor, bool silent);
 
 static bool check_iter_signature(DBusMessageIter *it, const char *sig)
 {
@@ -1743,6 +1745,13 @@ static int adapter_media_update_props(struct spa_bt_adapter *adapter,
 					adapter->tx_timestamping_supported = true;
 					spa_log_info(monitor->log, "Adapter %s: TX timestamping supported",
 							adapter->path);
+				} else if (spa_streq(feature, "hfp-hf") &&
+						monitor->backends[BACKEND_BLUEZ_TELEPHONY] &&
+						!monitor->backends[BACKEND_BLUEZ_TELEPHONY]->available) {
+					spa_log_info(monitor->log, "Adapter %s: BlueZ HFP-HF supported",
+							adapter->path);
+					monitor->backends[BACKEND_BLUEZ_TELEPHONY]->available = true;
+					reselect_backend(monitor, true);
 				}
 
 				dbus_message_iter_next(&iter);
@@ -2653,6 +2662,13 @@ static bool device_set_update_leader(struct spa_bt_set_membership *set)
 
 		if (!bap_duplex && !is_asha)
 			continue;
+
+		/* ASHA has no rank requirement. Keep a connected leader so that a
+		 * lower-ranked ear joining does not replace the public combine sink. */
+		if (is_asha && s->leader) {
+			leader = s;
+			break;
+		}
 
 		if (leader == NULL || s->rank < leader->rank ||
 				(s->rank == leader->rank && s->leader))
@@ -3941,6 +3957,7 @@ int64_t spa_bt_transport_get_delay_nsec(struct spa_bt_transport *t)
 	case SPA_BLUETOOTH_AUDIO_CODEC_APTX:
 	case SPA_BLUETOOTH_AUDIO_CODEC_APTX_HD:
 	case SPA_BLUETOOTH_AUDIO_CODEC_LDAC:
+	case SPA_BLUETOOTH_AUDIO_CODEC_SSC:
 		return 125 * SPA_NSEC_PER_MSEC;
 	case SPA_BLUETOOTH_AUDIO_CODEC_AAC_ELD:
 	case SPA_BLUETOOTH_AUDIO_CODEC_APTX_LL:
@@ -4818,11 +4835,46 @@ static const struct spa_bt_transport_implementation transport_impl = {
 	.set_delay = transport_set_delay,
 };
 
+/* An ASHA transport is created from its remote endpoint (see
+ * setup_asha_transport()), not through SetConfiguration, so the properties of
+ * the transport object are not parsed. Take only Delay from them: BlueZ sets it
+ * to the device's RenderDelay, the time from receiving an audio frame to
+ * playing it.
+ */
+static void asha_transport_update_delay(struct spa_bt_transport *transport,
+		DBusMessageIter *props_iter)
+{
+	struct spa_bt_monitor *monitor = transport->monitor;
+
+	while (dbus_message_iter_get_arg_type(props_iter) != DBUS_TYPE_INVALID) {
+		DBusMessageIter it[2];
+		const char *key;
+		uint16_t value;
+
+		dbus_message_iter_recurse(props_iter, &it[0]);
+		dbus_message_iter_get_basic(&it[0], &key);
+		dbus_message_iter_next(&it[0]);
+		dbus_message_iter_recurse(&it[0], &it[1]);
+
+		if (spa_streq(key, "Delay") &&
+				dbus_message_iter_get_arg_type(&it[1]) == DBUS_TYPE_UINT16) {
+			dbus_message_iter_get_basic(&it[1], &value);
+			spa_log_debug(monitor->log, "transport %p: ASHA Delay=%d",
+					transport, (int)value);
+			transport->delay_us = value * 100;
+			spa_bt_transport_emit_delay_changed(transport);
+		}
+
+		dbus_message_iter_next(props_iter);
+	}
+}
+
 static int setup_asha_transport(struct spa_bt_remote_endpoint *remote_endpoint, struct spa_bt_monitor *monitor)
 {
 	const struct media_codec * const * const media_codecs = monitor->media_codecs;
 	const struct media_codec *codec = NULL;
 	struct spa_bt_transport *transport;
+	unsigned int delay_us = SPA_BT_UNKNOWN_DELAY;
 	char hisyncid[32] = { 0 };
 	char *tpath;
 
@@ -4846,8 +4898,19 @@ static int setup_asha_transport(struct spa_bt_remote_endpoint *remote_endpoint, 
 
 	transport = spa_bt_transport_find(monitor, remote_endpoint->transport_path);
 	if (transport != NULL) {
+		if (transport->profile == SPA_BT_PROFILE_ASHA_SINK &&
+				transport->device == remote_endpoint->device &&
+				(remote_endpoint->device->connected_profiles & SPA_BT_PROFILE_ASHA_SINK) &&
+				transport->media_codec == codec &&
+				spa_streq(transport->remote_endpoint_path, remote_endpoint->path) &&
+				transport->hisyncid == remote_endpoint->hisyncid &&
+				transport->asha_right_side == remote_endpoint->asha_right_side)
+			return 0;
+
 		spa_log_debug(monitor->log, "transport %p: free %s",
 			transport, transport->path);
+		/* Same BlueZ object: its Delay is not announced again */
+		delay_us = transport->delay_us;
 		spa_bt_transport_free(transport);
 	}
 
@@ -4873,6 +4936,7 @@ static int setup_asha_transport(struct spa_bt_remote_endpoint *remote_endpoint, 
 	transport->device = remote_endpoint->device;
 	transport->hisyncid = remote_endpoint->hisyncid;
 	transport->asha_right_side = remote_endpoint->asha_right_side;
+	transport->delay_us = delay_us;
 
 	spa_list_append(&remote_endpoint->device->transport_list, &transport->device_link);
 
@@ -6788,6 +6852,15 @@ static void interface_added(struct spa_bt_monitor *monitor,
 	else if (spa_streq(interface_name, BLUEZ_DEVICE_SET_INTERFACE)) {
 		device_set_update_props(monitor, object_path, props_iter, NULL);
 	}
+	else if (spa_streq(interface_name, BLUEZ_MEDIA_TRANSPORT_INTERFACE)) {
+		struct spa_bt_transport *transport;
+
+		/* BlueZ exports an ASHA transport after its endpoint, so it
+		 * already exists here (see setup_asha_transport()). */
+		transport = spa_bt_transport_find(monitor, object_path);
+		if (transport != NULL && transport->profile == SPA_BT_PROFILE_ASHA_SINK)
+			asha_transport_update_delay(transport, props_iter);
+	}
 	else if (spa_streq(interface_name, BLUEZ_MEDIA_ENDPOINT_INTERFACE)) {
 		struct spa_bt_remote_endpoint *ep;
 		struct spa_bt_device *d;
@@ -7030,6 +7103,8 @@ static DBusHandlerResult filter_cb(DBusConnection *bus, DBusMessage *m, void *us
 
 				if (monitor->backends[BACKEND_NATIVE])
 					monitor->backends[BACKEND_NATIVE]->available = false;
+				if (monitor->backends[BACKEND_BLUEZ_TELEPHONY])
+					monitor->backends[BACKEND_BLUEZ_TELEPHONY]->available = false;
 
 				reselect_backend(monitor, true);
 			}
@@ -7977,6 +8052,8 @@ impl_init(const struct spa_handle_factory *factory,
 				this->backend_selection = BACKEND_HSPHFPD;
 			else if (spa_streq(str, "native"))
 				this->backend_selection = BACKEND_NATIVE;
+			else if (spa_streq(str, "bluez-telephony"))
+				this->backend_selection = BACKEND_BLUEZ_TELEPHONY;
 		}
 
 		if ((str = spa_dict_lookup(info, "bluez5.dummy-avrcp-player")) != NULL)
@@ -7991,6 +8068,7 @@ impl_init(const struct spa_handle_factory *factory,
 	this->backends[BACKEND_NATIVE] = backend_native_new(this, this->conn, info, this->quirks, support, n_support);
 	this->backends[BACKEND_OFONO] = backend_ofono_new(this, this->conn, info, this->quirks, support, n_support);
 	this->backends[BACKEND_HSPHFPD] = backend_hsphfpd_new(this, this->conn, info, this->quirks, support, n_support);
+	this->backends[BACKEND_BLUEZ_TELEPHONY] = backend_bluez_telephony_new(this, this->conn, info, this->quirks, support, n_support);
 
 	spa_list_append(&monitor_list, &this->link);
 

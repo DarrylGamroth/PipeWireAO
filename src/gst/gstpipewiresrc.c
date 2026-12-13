@@ -796,6 +796,7 @@ static GstBuffer *dequeue_buffer(GstPipeWireSrc *pwsrc)
   struct pw_time time;
   gboolean use_pool;
   guint i;
+  gsize buf_size;
   guint64 pts, dts, ticks, delay;
   gint64 dts_offset;
 
@@ -899,16 +900,6 @@ static GstBuffer *dequeue_buffer(GstPipeWireSrc *pwsrc)
   GST_BUFFER_OFFSET (buf) = h ? h->seq : GST_BUFFER_OFFSET_NONE;
   GST_BUFFER_PTS (buf) = pts;
   GST_BUFFER_DTS (buf) = dts;
-
-  if (pwsrc->media_type == SPA_MEDIA_TYPE_video) {
-    if (pwsrc->video_info.fps_n) {
-      GST_BUFFER_DURATION (buf) = gst_util_uint64_scale (GST_SECOND,
-          pwsrc->video_info.fps_d, pwsrc->video_info.fps_n);
-    }
-  } else {
-    GST_BUFFER_DURATION (buf) = gst_util_uint64_scale (GST_SECOND,
-        time.size * time.rate.num, time.rate.denom);
-  }
 
   crop = data->crop;
   if (crop && spa_meta_region_is_valid(crop)) {
@@ -1020,11 +1011,25 @@ static GstBuffer *dequeue_buffer(GstPipeWireSrc *pwsrc)
     pwsrc->buf_to_release = data->buf;
   }
 
-  if (gst_buffer_get_size(buf) == 0)
+  buf_size = gst_buffer_get_size (buf);
+  if (buf_size == 0)
   {
     GST_ERROR_OBJECT(pwsrc, "Buffer is empty, dropping this");
     gst_buffer_unref(buf);
-    buf = NULL;
+    return NULL;
+  }
+
+  if (pwsrc->media_type == SPA_MEDIA_TYPE_video) {
+    if (pwsrc->video_info.fps_n) {
+      GST_BUFFER_DURATION (buf) = gst_util_uint64_scale (GST_SECOND,
+          pwsrc->video_info.fps_d, pwsrc->video_info.fps_n);
+    }
+  } else if (pwsrc->media_type == SPA_MEDIA_TYPE_audio) {
+    if (GST_AUDIO_INFO_IS_VALID (&pwsrc->audio_info)) {
+      GST_BUFFER_DURATION (buf) = GST_FRAMES_TO_CLOCK_TIME (
+          buf_size / GST_AUDIO_INFO_BPF (&pwsrc->audio_info),
+          GST_AUDIO_INFO_RATE (&pwsrc->audio_info));
+    }
   }
 
   return buf;
@@ -1152,7 +1157,6 @@ static enum pw_stream_state
 wait_started (GstPipeWireSrc *this)
 {
   enum pw_stream_state state, prev_state = PW_STREAM_STATE_UNCONNECTED;
-  const char *error = NULL;
   struct timespec abstime;
   gboolean restart = FALSE;
 
@@ -1170,7 +1174,7 @@ wait_started (GstPipeWireSrc *this)
   }
 
   while (TRUE) {
-    state = pw_stream_get_state (this->stream->pwstream, &error);
+    state = pw_stream_get_state (this->stream->pwstream, NULL);
 
     GST_DEBUG_OBJECT (this, "waiting for started signal, state now %s",
         pw_stream_state_as_string (state));
@@ -1210,18 +1214,22 @@ static enum pw_stream_state
 wait_negotiated (GstPipeWireSrc *this)
 {
   enum pw_stream_state state;
-  const char *error = NULL;
   struct timespec abstime;
 
   pw_thread_loop_get_time (this->stream->core->loop, &abstime,
                   GST_PIPEWIRE_DEFAULT_TIMEOUT * SPA_NSEC_PER_SEC);
 
   while (TRUE) {
-    state = pw_stream_get_state (this->stream->pwstream, &error);
+    state = pw_stream_get_state (this->stream->pwstream, NULL);
 
     GST_DEBUG_OBJECT (this, "waiting for NEGOTIATED, now %s", pw_stream_state_as_string (state));
     if (state == PW_STREAM_STATE_ERROR)
       break;
+
+    if (state == PW_STREAM_STATE_UNCONNECTED) {
+      state = PW_STREAM_STATE_ERROR;
+      break;
+    }
 
     if (this->negotiated)
       break;
@@ -1249,7 +1257,6 @@ gst_pipewire_src_negotiate (GstBaseSrc * basesrc)
   g_autoptr (GstCaps) peercaps = NULL;
   g_autoptr (GPtrArray) possible = NULL;
   gboolean result = FALSE;
-  const char *error = NULL;
   uint32_t target_id;
 
   /* first see what is possible on our source pad */
@@ -1281,6 +1288,7 @@ gst_pipewire_src_negotiate (GstBaseSrc * basesrc)
 
   GST_DEBUG_OBJECT (basesrc, "have common caps (sanitized): %" GST_PTR_FORMAT, possible_caps);
 
+  pw_thread_loop_lock (pwsrc->stream->core->loop);
   if (pw_stream_get_state(pwsrc->stream->pwstream, NULL) == PW_STREAM_STATE_STREAMING) {
     g_autoptr (GstCaps) current_caps = NULL;
     g_autoptr (GstCaps) preferred_new_caps = NULL;
@@ -1296,6 +1304,7 @@ gst_pipewire_src_negotiate (GstBaseSrc * basesrc)
       GST_DEBUG_OBJECT (pwsrc,
                         "Stream running and new caps equal current ones. "
                         "Skipping renegotiation.");
+      pw_thread_loop_unlock (pwsrc->stream->core->loop);
       goto no_nego_needed;
     }
   }
@@ -1304,18 +1313,17 @@ gst_pipewire_src_negotiate (GstBaseSrc * basesrc)
   possible = gst_caps_to_format_all (possible_caps);
 
   /* first disconnect */
-  pw_thread_loop_lock (pwsrc->stream->core->loop);
-  if (pw_stream_get_state(pwsrc->stream->pwstream, &error) != PW_STREAM_STATE_UNCONNECTED) {
+  if (pw_stream_get_state(pwsrc->stream->pwstream, NULL) != PW_STREAM_STATE_UNCONNECTED) {
     GST_DEBUG_OBJECT (basesrc, "disconnect capture");
     pw_stream_disconnect (pwsrc->stream->pwstream);
     while (TRUE) {
-      enum pw_stream_state state = pw_stream_get_state (pwsrc->stream->pwstream, &error);
+      enum pw_stream_state state = pw_stream_get_state (pwsrc->stream->pwstream, NULL);
 
       GST_DEBUG_OBJECT (basesrc, "waiting for UNCONNECTED, now %s", pw_stream_state_as_string (state));
       if (state == PW_STREAM_STATE_UNCONNECTED)
         break;
 
-      if (state == PW_STREAM_STATE_ERROR || pwsrc->flushing)
+      if (pwsrc->flushing)
         goto connect_error;
 
       pw_thread_loop_wait (pwsrc->stream->core->loop);
@@ -1439,6 +1447,8 @@ handle_format_change (GstPipeWireSrc *pwsrc,
   g_autoptr (GstCaps) pw_peer_caps = NULL;
 
   g_clear_pointer (&pwsrc->caps, gst_caps_unref);
+  gst_audio_info_init (&pwsrc->audio_info);
+
   if (param == NULL) {
     GST_DEBUG_OBJECT (pwsrc, "clear format");
     pwsrc->negotiated = FALSE;
@@ -1521,6 +1531,7 @@ handle_format_change (GstPipeWireSrc *pwsrc,
         pwsrc->use_bufferpool = USE_BUFFERPOOL_NO;
 
       pwsrc->media_type = SPA_MEDIA_TYPE_audio;
+      gst_audio_info_from_caps (&pwsrc->audio_info, pwsrc->caps);
     }
   } else {
     pwsrc->negotiated = FALSE;
@@ -1706,7 +1717,6 @@ static GstFlowReturn
 gst_pipewire_src_create (GstPushSrc * psrc, GstBuffer ** buffer)
 {
   GstPipeWireSrc *pwsrc;
-  const char *error = NULL;
   GstBuffer *buf;
   gboolean update_time = FALSE, timeout = FALSE;
   GstCaps *caps = NULL;
@@ -1730,7 +1740,7 @@ gst_pipewire_src_create (GstPushSrc * psrc, GstBuffer ** buffer)
     if (pwsrc->stream == NULL)
       goto streaming_error;
 
-    state = pw_stream_get_state (pwsrc->stream->pwstream, &error);
+    state = pw_stream_get_state (pwsrc->stream->pwstream, NULL);
     if (state == PW_STREAM_STATE_ERROR)
       goto streaming_error;
 

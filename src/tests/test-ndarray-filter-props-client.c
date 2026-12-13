@@ -321,6 +321,12 @@ static void node_info(void *userdata, const struct pw_node_info *info)
 {
 	struct test_data *data = userdata;
 
+	if ((info->change_mask & PW_NODE_CHANGE_MASK_PROPS) &&
+	    (info->props == NULL || !spa_streq(spa_dict_lookup(info->props,
+			    PW_AO_RESET_CONTROL_KEY_RETRY_ON_DRAIN), "true"))) {
+		fail(data, "missing reset drain contract on public node");
+		return;
+	}
 	if ((info->change_mask & PW_NODE_CHANGE_MASK_STATE) &&
 	    info->state == PW_NODE_STATE_ERROR)
 		fail(data, "ndarray filter entered ERROR");

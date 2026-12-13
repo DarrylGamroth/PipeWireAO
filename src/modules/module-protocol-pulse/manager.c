@@ -70,6 +70,7 @@ struct object {
 
 	void *info;
 	unsigned int creating:1;
+	unsigned int initializing:1;
 	unsigned int removing:1;
 
 	struct spa_param_info *params;
@@ -367,6 +368,11 @@ static const struct object_info module_info = {
 	.destroy = module_destroy,
 };
 
+static bool card_is_hidden(const struct spa_dict *props)
+{
+	return spa_atob(spa_dict_lookup(props, "pulse.hide"));
+}
+
 /* device */
 static void device_event_info(void *data, const struct pw_device_info *info)
 {
@@ -384,7 +390,12 @@ static void device_event_info(void *data, const struct pw_device_info *info)
 	o->params = info->params;
 
 	if (info->change_mask & PW_DEVICE_CHANGE_MASK_PROPS) {
+		bool was_card = pw_manager_object_is_card(&o->this);
+		if (!o->creating && was_card && card_is_hidden(info->props))
+			manager_emit_removed(o->manager, &o->this);
 		pw_properties_update(o->this.props, info->props);
+		if (!o->creating && !was_card && pw_manager_object_is_card(&o->this))
+			manager_emit_added(o->manager, &o->this);
 		changed++;
 	}
 
@@ -526,8 +537,8 @@ static void node_event_info(void *data, const struct pw_node_info *info)
 			switch (id) {
 			case SPA_PARAM_Props:
 			case SPA_PARAM_PropInfo:
-			case SPA_PARAM_Format:
-			case SPA_PARAM_EnumFormat:
+			case SPA_PARAM_EnumPortConfig:
+			case SPA_PARAM_PortConfig:
 			/* also emit changed for the Latency param because the stream might
 			 * now be linked. FIXME, we should check if a new link is made for
 			 * a stream and only emit a changed event in that case. */
@@ -578,8 +589,14 @@ static void node_destroy(struct object *o)
 	}
 }
 
-static int stream_type_from_media_class(const char *media_class)
+static int stream_type_from_media_class(const struct spa_dict *props)
 {
+	const char *media_class;
+
+	media_class = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+	if (media_class == NULL)
+		return PW_MANAGER_STREAM_TYPE_NONE;
+
 	if (spa_streq(media_class, "Audio/Sink") ||
 	    spa_streq(media_class, "Audio/Duplex"))
 		return PW_MANAGER_STREAM_TYPE_SINK;
@@ -595,78 +612,135 @@ static int stream_type_from_media_class(const char *media_class)
 		return PW_MANAGER_STREAM_TYPE_NONE;
 }
 
-static int update_sink_monitor_props(struct object *o, const struct spa_dict *props)
+static struct object *find_child_stream(struct object *o, const char *group)
 {
-	const char *str;
+	struct object *c;
 
-	pw_properties_update(o->this.props, props);
+	spa_list_for_each(c, &o->child_list, link) {
+		if (spa_streq(group, &c->this.u.stream.group[13]))
+			return c;
+	}
+	return NULL;
+}
 
-	pw_properties_set(o->this.props, PW_KEY_MEDIA_CLASS, "Audio/Source");
-	pw_properties_set(o->this.props, PW_KEY_DEVICE_CLASS, "monitor");
+static int update_stream_props(struct object *o, const struct spa_dict *props)
+{
+	int res, changed = 0;
+	const char *group_props, *str;
+	const struct spa_dict_item *it;
 
-	if ((str = pw_properties_get(o->this.props, PW_KEY_NODE_NAME)) == NULL)
-		str = "unknown";
-	pw_properties_setf(o->this.props, PW_KEY_NODE_NAME, "%s.monitor", str);
-	if ((str = pw_properties_get(o->this.props, PW_KEY_NODE_DESCRIPTION)) == NULL)
-		str = "Unknown";
-	pw_properties_setf(o->this.props, PW_KEY_NODE_DESCRIPTION, "Monitor of %s", str);
-	return 1;
+	group_props = spa_dict_lookup(props, o->this.u.stream.group);
+
+        spa_dict_for_each(it, props) {
+		if (spa_strstartswith(it->key, "stream.props."))
+			continue;
+		if ((res = pw_properties_set(o->this.props, it->key, it->value)) >= 0)
+                        changed += res;
+	}
+	if (group_props != NULL) {
+		changed += pw_properties_update_string(o->this.props,
+				group_props, strlen(group_props));
+	}
+	if (o->this.u.stream.monitor) {
+		pw_properties_set(o->this.props, PW_KEY_MEDIA_CLASS, "Audio/Source");
+		pw_properties_set(o->this.props, PW_KEY_DEVICE_CLASS, "monitor");
+
+		if ((str = pw_properties_get(o->this.props, PW_KEY_NODE_NAME)) == NULL)
+			str = "unknown";
+		pw_properties_setf(o->this.props, PW_KEY_NODE_NAME, "%s.monitor", str);
+		if ((str = pw_properties_get(o->this.props, PW_KEY_NODE_DESCRIPTION)) == NULL)
+			str = "Unknown";
+		pw_properties_setf(o->this.props, PW_KEY_NODE_DESCRIPTION, "Monitor of %s", str);
+	}
+	return changed;
 }
 
 static void node_update_children(struct object *o)
 {
 	struct manager *m = o->manager;
-	const char *media_class;
-	int stream_type;
-	struct object *c;
+	struct pw_node_info *info = o->info;
+	struct spa_list *param_list = pw_manager_object_get_param_list(&o->this);
+	struct pw_manager_param *p;
 
-	if (!spa_streq(o->this.type, PW_TYPE_INTERFACE_Node) ||
-	    (media_class = pw_properties_get(o->this.props, PW_KEY_MEDIA_CLASS)) == NULL ||
-	    (stream_type = stream_type_from_media_class(media_class)) == PW_MANAGER_STREAM_TYPE_NONE)
-		return;
+	spa_list_for_each(p, param_list, link) {
+		enum spa_direction dir;
+		enum spa_param_port_config_mode mode;
+		bool monitor = false, control = false, valid = false;
+		struct spa_pod *format = NULL;
+		const char *group = NULL;
+		struct object *c;
 
-	if (o->creating) {
-		if ((c = alloc_object(m, o->this.id, o->this.permissions,
-						PW_TYPE_INTERFACE_NODE_Stream, 0,
-						&o->this.props->dict)) == NULL) {
-			pw_log_error("can't alloc object for %u %s/%d: %m",
-					o->this.id, o->this.type, o->this.version);
-			return;
+		if (p->id != SPA_PARAM_PortConfig)
+			continue;
+
+		o->initializing = false;
+
+		if (spa_pod_parse_object(p->param,
+				SPA_TYPE_OBJECT_ParamPortConfig, NULL,
+				SPA_PARAM_PORT_CONFIG_direction,	SPA_POD_Id(&dir),
+				SPA_PARAM_PORT_CONFIG_mode,		SPA_POD_Id(&mode),
+				SPA_PARAM_PORT_CONFIG_monitor,		SPA_POD_OPT_Bool(&monitor),
+				SPA_PARAM_PORT_CONFIG_control,		SPA_POD_OPT_Bool(&control),
+				SPA_PARAM_PORT_CONFIG_format,		SPA_POD_OPT_Pod(&format),
+				SPA_PARAM_PORT_CONFIG_group,		SPA_POD_OPT_String(&group)) < 0) {
+			pw_log_error("%p: cannot parse PortConfig param", m);
+			continue;
 		}
-		c->parent = o;
-		c->this.u.stream.type = stream_type;
-		c->this.u.stream.monitor = false;
-		spa_list_append(&o->child_list, &c->link);
-		update_device_info(&m->this, &c->this, NULL);
-
-		if (stream_type == PW_MANAGER_STREAM_TYPE_SINK) {
+		c = find_child_stream(o, group);
+		if (c == NULL) {
 			if ((c = alloc_object(m, o->this.id, o->this.permissions,
 							PW_TYPE_INTERFACE_NODE_Stream, 0,
-							&o->this.props->dict)) == NULL) {
+							NULL)) == NULL) {
 				pw_log_error("can't alloc object for %u %s/%d: %m",
 						o->this.id, o->this.type, o->this.version);
-				return;
+				continue;
 			}
 			c->parent = o;
-			c->this.u.stream.type = PW_MANAGER_STREAM_TYPE_SOURCE;
-			c->this.u.stream.monitor = true;
+			c->this.serial = o->this.serial;
+			c->this.index = o->this.index;
+			c->this.u.stream.monitor = false;
+			if (group != NULL)
+				snprintf(c->this.u.stream.group, sizeof (c->this.u.stream.group),
+						"stream.props.%s", group);
+
+			update_stream_props(c, &o->this.props->dict);
+
+			c->this.u.stream.type = stream_type_from_media_class(&c->this.props->dict);
 			spa_list_append(&o->child_list, &c->link);
+			update_device_info(&m->this, &c->this, NULL, &valid);
+			c->initializing = !valid;
 
-			update_sink_monitor_props(c, &o->this.props->dict);
-			update_device_info(&m->this, &c->this, NULL);
-		}
-	} else if (o->changed > 0) {
-		struct pw_node_info *info = o->info;
+			pw_log_debug("%p new %p group %s %d", o, c, group, c->this.u.stream.type);
 
-		spa_list_for_each(c, &o->child_list, link) {
-			int changed = 0;
-			if (info->change_mask & PW_NODE_CHANGE_MASK_PROPS) {
-				if (c->this.u.stream.monitor)
-					changed += update_sink_monitor_props(c, info->props);
-				else
-					changed += pw_properties_update(c->this.props, info->props);
+			if (monitor && c->this.u.stream.type == PW_MANAGER_STREAM_TYPE_SINK) {
+				if ((c = alloc_object(m, o->this.id, o->this.permissions,
+								PW_TYPE_INTERFACE_NODE_Stream, 0,
+								NULL)) == NULL) {
+					pw_log_error("can't alloc object for %u %s/%d: %m",
+							o->this.id, o->this.type, o->this.version);
+					continue;
+				}
+				c->parent = o;
+				c->this.serial = o->this.serial;
+				c->this.index = o->this.index;
+				c->this.u.stream.monitor = true;
+				if (group != NULL)
+					snprintf(c->this.u.stream.group, sizeof (c->this.u.stream.group),
+							"stream.props.%s", group);
+				update_stream_props(c, &o->this.props->dict);
+
+				c->this.u.stream.type = PW_MANAGER_STREAM_TYPE_SOURCE;
+				spa_list_append(&o->child_list, &c->link);
+				update_device_info(&m->this, &c->this, NULL, &valid);
+				c->initializing = !valid;
 			}
-			changed += update_device_info(&m->this, &c->this, NULL);
+		}
+		else if (o->changed > 0) {
+			int changed = 0;
+			if (info->change_mask & PW_NODE_CHANGE_MASK_PROPS)
+				changed += update_stream_props(c, info->props);
+			changed += update_device_info(&m->this, &c->this, NULL, &valid);
+			c->initializing = !valid;
 			c->changed = changed;
 		}
 	}
@@ -682,12 +756,18 @@ int pw_manager_node_state(struct pw_manager_object *obj)
 	return node_state(info->state);
 }
 
+static void node_init(struct object *object)
+{
+	object->initializing = true;
+}
+
 static const struct object_info node_info = {
 	.type = PW_TYPE_INTERFACE_Node,
 	.version = PW_VERSION_NODE,
 	.events = &node_events,
 	.update_children = node_update_children,
 	.destroy = node_destroy,
+	.init = node_init,
 };
 
 /* link */
@@ -901,8 +981,10 @@ static void manager_do_emit(struct manager *m, struct object *o)
 		o->object_info->update_children(o);
 
 	if (o->creating) {
-		o->creating = false;
-		manager_emit_added(m, &o->this);
+		if (!o->initializing) {
+			o->creating = false;
+			manager_emit_added(m, &o->this);
+		}
 	} else if (o->changed > 0) {
 		manager_emit_updated(m, &o->this);
 	}
@@ -1232,7 +1314,7 @@ bool pw_manager_object_is_card(struct pw_manager_object *o)
 	const char *str;
 	return spa_streq(o->type, PW_TYPE_INTERFACE_Device) &&
 		(str = pw_properties_get(o->props, PW_KEY_MEDIA_CLASS)) != NULL &&
-		spa_streq(str, "Audio/Device");
+		spa_streq(str, "Audio/Device") && !card_is_hidden(&o->props->dict);
 }
 
 static int manager_object_stream_type(struct pw_manager_object *o)

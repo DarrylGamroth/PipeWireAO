@@ -9,6 +9,7 @@
 
 #include <spa/utils/defs.h>
 #include <spa/utils/json.h>
+#include <spa/utils/json-builder.h>
 #include <spa/utils/string.h>
 #include <spa/utils/cleanup.h>
 
@@ -754,6 +755,11 @@ PWTEST(json_float_check)
 		{ "-.0", 1, 0 },
 		{ "-1E10", 1, 1 },
 
+		{ "\xb1", 0, 0 },	/* high byte aliases to '1' under &0x7f */
+		{ "\xb0", 0, 0 },	/* high byte aliases to '0' */
+		{ "1\xb0", 0, 0 },
+		{ "1\xae\x35", 0, 0 },	/* 0xae aliases to '.' */
+
 	};
 	unsigned i;
 	float v;
@@ -763,6 +769,44 @@ PWTEST(json_float_check)
 	}
 	for (i = 0; i < SPA_N_ELEMENTS(val); i++) {
 		pwtest_int_eq(spa_json_is_json_number(val[i].str, strlen(val[i].str)), val[i].jsonres);
+	}
+	return PWTEST_PASS;
+}
+
+PWTEST(json_string_check)
+{
+	struct {
+		const char *str;
+		int jsonres;
+	} val[] = {
+		{ "\"\"", 1 },
+		{ "\"a\"", 1 },
+		{ "\"hello world\"", 1 },
+		{ "\"\\n\"", 1 },
+		{ "\"\\\"\"", 1 },
+		{ "\"\\\\\"", 1 },
+		{ "\"\\/\"", 1 },
+		{ "\"\\b\\f\\n\\r\\t\"", 1 },
+		{ "\"\\u00e9\"", 1 },
+		{ "\"\\uABCD\"", 1 },
+		{ "\"a\\u0041b\"", 1 },
+		{ "\"\xc3\xa9\"", 1 },		/* UTF-8 */
+
+		{ "", 0 },
+		{ "\"", 0 },
+		{ "abc", 0 },			/* bare word */
+		{ "\"abc", 0 },			/* unterminated */
+		{ "\"ab\"c", 0 },		/* trailing junk */
+		{ "\"\\x\"", 0 },		/* bad escape */
+		{ "\"\\u12\"", 0 },		/* short \u */
+		{ "\"\\u12zz\"", 0 },		/* bad \u hex */
+		{ "\"\\\"", 0 },		/* dangling escape */
+		{ "\"\x01\"", 0 },		/* raw control char */
+	};
+	unsigned i;
+
+	for (i = 0; i < SPA_N_ELEMENTS(val); i++) {
+		pwtest_int_eq(spa_json_is_json_string(val[i].str, strlen(val[i].str)), val[i].jsonres);
 	}
 	return PWTEST_PASS;
 }
@@ -1152,8 +1196,30 @@ PWTEST(json_object_find)
 }
 
 
+PWTEST(json_reformat_keys)
+{
+	const char *json = "{\"shape\":[{\"a\\\"b\":true}],\"name\":\"x\"}";
+	spa_autofree char *out = spa_json_builder_reformat(json, 0);
+	spa_autofree char *mixed = spa_json_builder_reformat("{ bare = { \"a\" = 42 } }", 0);
+	struct spa_json_builder b;
+	char buf[128];
+
+	pwtest_ptr_notnull(out);
+	pwtest_str_eq(out, json);
+	pwtest_ptr_notnull(mixed);
+	pwtest_str_eq(mixed, "{\"bare\":{\"a\":42}}");
+	pwtest_int_eq(spa_json_builder_membuf(&b, buf, sizeof(buf), 0), 0);
+	spa_json_builder_object_push(&b, NULL, "{");
+	spa_json_builder_object_value(&b, true, "\"key\"", "{\"a\":1}");
+	spa_json_builder_pop(&b, "}");
+	pwtest_int_eq(spa_json_builder_close(&b), 0);
+	pwtest_str_eq(buf, "{\"\\\"key\\\"\":{\"a\":1}}");
+	return PWTEST_PASS;
+}
+
 PWTEST_SUITE(spa_json)
 {
+	pwtest_add(json_reformat_keys, PWTEST_NOARG);
 	pwtest_add(json_abi, PWTEST_NOARG);
 	pwtest_add(json_parse, PWTEST_NOARG);
 	pwtest_add(json_parse_fail, PWTEST_NOARG);
@@ -1162,6 +1228,7 @@ PWTEST_SUITE(spa_json)
 	pwtest_add(json_overflow, PWTEST_NOARG);
 	pwtest_add(json_float, PWTEST_NOARG);
 	pwtest_add(json_float_check, PWTEST_NOARG);
+	pwtest_add(json_string_check, PWTEST_NOARG);
 	pwtest_add(json_int, PWTEST_NOARG);
 	pwtest_add(json_data, PWTEST_NOARG);
 	pwtest_add(json_object_find, PWTEST_NOARG);

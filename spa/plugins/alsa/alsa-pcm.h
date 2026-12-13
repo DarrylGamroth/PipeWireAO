@@ -118,6 +118,7 @@ struct state {
 	snd_pcm_stream_t stream;
 	snd_output_t *output;
 	char name[64];
+	char open_params[128];
 
 	struct spa_hook_list hooks;
 	struct spa_callbacks callbacks;
@@ -216,6 +217,7 @@ struct state {
 	uint32_t driver_duration;
 
 	unsigned int alsa_started:1;
+	unsigned int alsa_disconnected:1;
 	unsigned int alsa_sync:1;
 	unsigned int alsa_sync_warning:1;
 	unsigned int following:1;

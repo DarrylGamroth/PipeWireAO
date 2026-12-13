@@ -37,6 +37,10 @@ extern "C" {
 /** Version 1 owner-mediated processing-state reset contract. */
 #define PW_AO_RESET_CONTROL_VERSION 1u
 #define PW_AO_RESET_CONTROL_KEY_ENABLED "pipewireao.reset-control"
+/** When true, only a matching -EAGAIN guarantees that deferred processing
+ *  prevented entry into reset. A stopped owner may be retried with a new
+ *  token within the same deadline. Other errors can follow partial reset. */
+#define PW_AO_RESET_CONTROL_KEY_RETRY_ON_DRAIN "pipewireao.reset-control.retry-on-drain"
 #define PW_AO_RESET_CONTROL_KEY_VERSION "pipewireao.reset-control.version"
 #define PW_AO_RESET_CONTROL_KEY_REQUEST_TOKEN "pipewireao.reset-control.request-token"
 #define PW_AO_RESET_CONTROL_KEY_COMPLETED_TOKEN "pipewireao.reset-control.completed-token"

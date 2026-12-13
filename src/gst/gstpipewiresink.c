@@ -1005,7 +1005,6 @@ gst_pipewire_sink_render (GstBaseSink * bsink, GstBuffer * buffer)
 {
   GstPipeWireSink *pwsink;
   GstFlowReturn res = GST_FLOW_OK;
-  const char *error = NULL;
 
   pwsink = GST_PIPEWIRE_SINK (bsink);
 
@@ -1034,7 +1033,7 @@ gst_pipewire_sink_render (GstBaseSink * bsink, GstBuffer * buffer)
   }
 
   pw_thread_loop_lock (pwsink->stream->core->loop);
-  if (pw_stream_get_state (pwsink->stream->pwstream, &error) != PW_STREAM_STATE_STREAMING)
+  if (pw_stream_get_state (pwsink->stream->pwstream, NULL) != PW_STREAM_STATE_STREAMING)
     goto done_unlock;
 
   if (buffer->pool != GST_BUFFER_POOL_CAST (pwsink->stream->pool)) {
@@ -1107,7 +1106,7 @@ gst_pipewire_sink_render (GstBaseSink * bsink, GstBuffer * buffer)
       }
 
       pw_thread_loop_lock (pwsink->stream->core->loop);
-      if (pw_stream_get_state (pwsink->stream->pwstream, &error) != PW_STREAM_STATE_STREAMING) {
+      if (pw_stream_get_state (pwsink->stream->pwstream, NULL) != PW_STREAM_STATE_STREAMING) {
         gst_buffer_unref (b);
         goto done_unlock;
       }
@@ -1268,6 +1267,50 @@ static  gboolean gst_pipewire_sink_event (GstBaseSink *sink, GstEvent *event) {
 
       gst_buffer_pool_set_flushing(GST_BUFFER_POOL_CAST(pw_sink->stream->pool), FALSE);
       pw_thread_loop_unlock (pw_sink->stream->core->loop);
+      break;
+    }
+    case GST_EVENT_TAG:
+    {
+      GstTagList *tags;
+      g_autofree gchar *title = NULL;
+      g_autofree gchar *artist = NULL;
+      g_autofree gchar *name = NULL;
+      struct spa_dict_item items[3];
+      uint32_t n_items = 0;
+
+      /* Show what is playing, as pulsesink does: media.title and
+       * media.artist, and media.name, which is what mixers such as
+       * pavucontrol show ("application.name: media.name").
+       *
+       * media.name only if the stream has an application.name (e.g. from
+       * stream-properties): session managers remember a stream's settings
+       * under the first of media.role, application.id, application.name,
+       * media.name it has (WirePlumber's state-stream). Without
+       * application.name, media.name is that key, so it stays the stream's
+       * name (client-name), or each title would start with default
+       * settings. */
+      gst_event_parse_tag (event, &tags);
+      if (gst_tag_list_get_string (tags, GST_TAG_TITLE, &title))
+        items[n_items++] = SPA_DICT_ITEM_INIT(PW_KEY_MEDIA_TITLE, title);
+      if (gst_tag_list_get_string (tags, GST_TAG_ARTIST, &artist))
+        items[n_items++] = SPA_DICT_ITEM_INIT(PW_KEY_MEDIA_ARTIST, artist);
+
+      if (n_items > 0 && pw_sink->stream->pwstream) {
+        const struct pw_properties *props;
+
+        pw_thread_loop_lock (pw_sink->stream->core->loop);
+        props = pw_stream_get_properties (pw_sink->stream->pwstream);
+        if (title && props && pw_properties_get (props, PW_KEY_APP_NAME)) {
+          name = artist ? g_strdup_printf ("%s \u2013 %s", title, artist)
+                        : g_strdup (title);
+          items[n_items++] = SPA_DICT_ITEM_INIT(PW_KEY_MEDIA_NAME, name);
+        }
+        GST_DEBUG_OBJECT (pw_sink, "tags: title '%s', artist '%s', name '%s'",
+            GST_STR_NULL (title), GST_STR_NULL (artist), GST_STR_NULL (name));
+        pw_stream_update_properties (pw_sink->stream->pwstream,
+            &SPA_DICT_INIT(items, n_items));
+        pw_thread_loop_unlock (pw_sink->stream->core->loop);
+      }
       break;
     }
     default:

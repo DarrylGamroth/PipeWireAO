@@ -191,32 +191,74 @@ static const struct spa_node_events events = {
 	.event = filter_event,
 };
 
+static int reuse_converted(void *data, uint32_t port_id, uint32_t buffer_id)
+{
+	spa_assert_se(port_id == 3 && buffer_id == 1);
+	*(bool *)data = true;
+	return 0;
+}
+
+static void test_filter_time(void)
+{
+	struct filter f = { 0 };
+	struct stream s = { .direction = SPA_DIRECTION_OUTPUT, .rate_size = 42 };
+	struct pw_filter_port_info info = { .size = 99 };
+	struct pw_time time = { .delay = 1, .buffered = 1 };
+
+	f.this.state = PW_FILTER_STATE_STREAMING;
+	f.port_info.now = 123;
+	spa_assert_se(pw_filter_get_port_info(&f.this, s.user_data, &info,
+				offsetof(struct pw_filter_port_info, size)) == 0);
+	spa_assert_se(info.now == 123 && info.size == 99);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+	spa_assert_se(pw_filter_get_time(&f.this, &time) == 0);
+#pragma GCC diagnostic pop
+	spa_assert_se(time.now == 123 && time.delay == 0 && time.buffered == 0);
+}
+
 int main(int argc, char *argv[])
 {
 	struct filter filter = { 0 };
-	struct port output = { 0 };
+	struct stream output = { .direction = SPA_DIRECTION_OUTPUT };
+	struct port port = { .stream = &output, .direction = SPA_DIRECTION_OUTPUT };
 	struct spa_hook listener = { 0 };
 	struct retry_capture capture = { 0 };
+	bool reused = false;
+	static const struct spa_node_methods methods = {
+		SPA_VERSION_NODE_METHODS,
+		.port_reuse_buffer = reuse_converted,
+	};
+	struct spa_node converter = { .iface = SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_Node,
+				SPA_VERSION_NODE, &methods, &reused) };
 	uint32_t index;
 
 	pw_init(&argc, &argv);
+	test_filter_time();
+	spa_assert_se(offsetof(struct stream, user_data) % _Alignof(max_align_t) == 0);
 	test_timeout();
 	test_reservation();
 	spa_hook_list_init(&filter.hooks);
 	spa_hook_list_append(&filter.hooks, &listener, &events, &capture);
 	pw_map_init(&filter.ports[SPA_DIRECTION_OUTPUT], 1, 1);
 	spa_assert_se(pw_map_insert_new(&filter.ports[SPA_DIRECTION_OUTPUT],
-			&output) == 0);
+			&port) == 0);
 	output.n_buffers = 1;
 	output.buffers[0].id = 0;
 	filter.flags = PW_FILTER_FLAG_OUTPUT_RETURN_RETRY;
 	spa_assert_se(impl_port_reuse_buffer(&filter, 0, 0) == 0);
-	spa_ringbuffer_get_write_index(&output.queued.ring, &index);
+	spa_ringbuffer_get_write_index(&output.dequeued.ring, &index);
 	spa_assert_se(index == 1);
 	spa_assert_se(capture.requests == 1);
+	spa_assert_se(pop_queue(&output, &output.dequeued) == &output.buffers[0]);
 	filter.flags = 0;
 	spa_assert_se(impl_port_reuse_buffer(&filter, 0, 0) == 0);
 	spa_assert_se(capture.requests == 1);
+	spa_assert_se(impl_port_reuse_buffer(&filter, 0, 1) == -EINVAL);
+	port.convert_id = 3;
+	output.convert = &converter;
+	spa_assert_se(impl_port_reuse_buffer(&filter, 0, 1) == 0);
+	spa_assert_se(reused);
 	pw_map_clear(&filter.ports[SPA_DIRECTION_OUTPUT]);
 	pw_deinit();
 	return 0;

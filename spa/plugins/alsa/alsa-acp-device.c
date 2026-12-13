@@ -25,6 +25,8 @@
 #include <spa/monitor/utils.h>
 #include <spa/monitor/event.h>
 #include <spa/param/param.h>
+#include <spa/param/audio/iec958-types.h>
+#include <spa/param/audio/layout-types.h>
 #include <spa/pod/filter.h>
 #include <spa/pod/parser.h>
 #include <spa/pod/dynamic.h>
@@ -167,19 +169,54 @@ static int replace_string(const char *str, const char *val, const char *rep,
 	return 0;
 }
 
-static int emit_node(struct impl *this, struct acp_device *dev)
+static const char *device_port_prop(struct acp_device *dev, const char *key)
+{
+	const char *value = NULL, *p;
+	uint32_t i;
+
+	for (i = 0; i < dev->n_ports; i++) {
+		p = acp_dict_lookup(&dev->ports[i]->props, key);
+		if (p == NULL || (value != NULL && !spa_streq(p, value)))
+			return NULL;
+		value = p;
+	}
+	return value;
+}
+
+static inline void iec958_codecs_to_json(const uint32_t *codecs, size_t n_codecs,
+		char *buf, size_t maxsize)
+{
+	struct spa_strbuf b;
+
+	spa_strbuf_init(&b, buf, maxsize);
+	spa_strbuf_append(&b, "[");
+	for (size_t i = 0; i < n_codecs; ++i)
+		spa_strbuf_append(&b, "%s\"%s\"", (i ? "," : ""),
+				spa_type_audio_iec958_codec_to_short_name(codecs[i]));
+	spa_strbuf_append(&b, "]");
+}
+
+
+static int emit_node(struct impl *this, struct acp_card_profile *profile,
+		struct acp_device *dev)
 {
 	struct spa_dict_item *items;
 	const struct acp_dict_item *it;
 	uint32_t n_items, i;
-	char device_name[128], path[210], channels[16], ch[12], routes[16];
+	char device_name[128], path[210], channels[16], ch[12], routes[16], rate[16];
 	char card_index[16], card_name[64];
 	char positions[MAX_CHANNELS * 12];
 	char codecs[512];
 	struct spa_device_object_info info;
 	struct acp_card *card = this->card;
-	const char *stream, *card_id, *bus, *product;
+	const char *alsa_path, *stream, *card_id, *bus, *product, *port_id;
+	const char *profile_desc = NULL;
 	struct spa_strbuf b;
+	const struct acp_encoder *encoder = dev->encoder ? dev->encoder :
+			(profile->flags & ACP_PROFILE_ENCODER) &&
+			profile->encoder_device == dev ? profile->encoder : NULL;
+	const char *encoder_path = dev->encoder ? dev->encoder_alsa_path :
+			profile->encoder_alsa_path;
 
 	info = SPA_DEVICE_OBJECT_INFO_INIT();
 	info.type = SPA_TYPE_INTERFACE_Node;
@@ -194,7 +231,7 @@ static int emit_node(struct impl *this, struct acp_device *dev)
 
 	info.change_mask = SPA_DEVICE_OBJECT_CHANGE_MASK_PROPS;
 
-	items = alloca((dev->props.n_items + 13) * sizeof(*items));
+	items = alloca((dev->props.n_items + 19) * sizeof(*items));
 	n_items = 0;
 
 	snprintf(card_index, sizeof(card_index), "%d", card->index);
@@ -202,11 +239,14 @@ static int emit_node(struct impl *this, struct acp_device *dev)
 	snprintf(card_name, sizeof(card_name), "%s", card_id ? card_id : card_index);
 
 	replace_string(dev->device_strings[0], "%f", card_index, device_name, sizeof(device_name));
+	alsa_path = encoder != NULL && encoder_path != NULL ?
+			encoder_path : device_name;
 
 	snprintf(path, sizeof(path), "alsa:acp:%s:%d:%s", card_name, dev->index, stream);
 	items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_OBJECT_PATH, path);
-	items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_API_ALSA_PATH, device_name);
-	if (dev->flags & ACP_DEVICE_UCM_DEVICE)
+	items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_API_ALSA_PATH, alsa_path);
+	if ((dev->flags & ACP_DEVICE_UCM_DEVICE) &&
+	    !(encoder != NULL && encoder_path != NULL))
 		items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_API_ALSA_OPEN_UCM, "true");
 	items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_API_ALSA_PCM_CARD, card_index);
 	items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_API_ALSA_PCM_STREAM, stream);
@@ -215,32 +255,62 @@ static int emit_node(struct impl *this, struct acp_device *dev)
 	bus = acp_dict_lookup(&card->props, SPA_KEY_DEVICE_BUS);
 	items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_DEVICE_BUS, bus);
 
-	snprintf(channels, sizeof(channels), "%d", dev->format.channels);
+	snprintf(channels, sizeof(channels), "%d",
+			encoder != NULL ? encoder->channels : dev->format.channels);
 	items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_AUDIO_CHANNELS, channels);
 
 	spa_strbuf_init(&b, positions, sizeof(positions));
-	spa_strbuf_append(&b, "[");
-	for (i = 0; i < dev->format.channels; i++) {
-		spa_strbuf_append(&b, "%s%s", i == 0 ? " " : ", ",
-				acp_channel_str(ch, sizeof(ch), dev->format.map[i]));
+	if (encoder != NULL) {
+		spa_strbuf_append(&b, "%s", encoder->position);
+	} else {
+		spa_strbuf_append(&b, "[");
+		for (i = 0; i < dev->format.channels; i++) {
+			spa_strbuf_append(&b, "%s%s", i == 0 ? " " : ", ",
+					acp_channel_str(ch, sizeof(ch), dev->format.map[i]));
+		}
+		spa_strbuf_append(&b, " ]");
 	}
-	spa_strbuf_append(&b, " ]");
 	items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_AUDIO_POSITION, positions);
 
-	if (dev->n_codecs > 0) {
-		acp_iec958_codecs_to_json(dev->codecs, dev->n_codecs, codecs, sizeof(codecs));
+	if (dev->n_codecs > 0 || encoder != NULL) {
+		uint32_t list[SPA_N_ELEMENTS(dev->codecs) + 1];
+		uint32_t n_list = dev->n_codecs;
+
+		memcpy(list, dev->codecs, n_list * sizeof(list[0]));
+		/* S/PDIF has no ELD, so selecting an encoder is what says the
+		 * receiver can decode its codec */
+		if (encoder != NULL)
+			list[n_list++] = encoder->iec958_codec;
+		iec958_codecs_to_json(list, n_list, codecs, sizeof(codecs));
 		items[n_items++] = SPA_DICT_ITEM_INIT("iec958.codecs", codecs);
+	}
+	if (encoder != NULL) {
+		items[n_items++] = SPA_DICT_ITEM_INIT("iec958.encoder", encoder->name);
+		items[n_items++] = SPA_DICT_ITEM_INIT("iec958.codec",
+				spa_type_audio_iec958_codec_to_short_name(encoder->iec958_codec));
+		items[n_items++] = SPA_DICT_ITEM_INIT("iec958.layout", encoder->layout);
+		spa_scnprintf(rate, sizeof(rate), "%u", encoder->rate);
+		items[n_items++] = SPA_DICT_ITEM_INIT("iec958.rate", rate);
 	}
 
 	snprintf(routes, sizeof(routes), "%d", dev->n_ports);
 	items[n_items++] = SPA_DICT_ITEM_INIT("device.routes", routes);
 
-	if (dev->n_ports == 1 &&
-	    (product = acp_dict_lookup(&dev->ports[0]->props, SPA_KEY_DEVICE_PRODUCT_NAME)))
+	if ((product = device_port_prop(dev, SPA_KEY_DEVICE_PRODUCT_NAME)))
 		items[n_items++] = SPA_DICT_ITEM_INIT(ACP_KEY_HDMI_PRODUCT_NAME, product);
+	if ((port_id = device_port_prop(dev, ACP_KEY_HDMI_PORT_ID)))
+		items[n_items++] = SPA_DICT_ITEM_INIT(ACP_KEY_HDMI_PORT_ID, port_id);
 
-	acp_dict_for_each(it, &dev->props)
+	/* a 5.1 encoder on a stereo output isn't stereo */
+	if (encoder != NULL && encoder->channels != dev->format.channels) {
+		profile_desc = spa_i18n_text(acp_i18n, encoder->description);
+		items[n_items++] = SPA_DICT_ITEM_INIT("device.profile.description", profile_desc);
+	}
+	acp_dict_for_each(it, &dev->props) {
+		if (profile_desc != NULL && spa_streq(it->key, "device.profile.description"))
+			continue;
 		items[n_items++] = SPA_DICT_ITEM_INIT(it->key, it->value);
+	}
 
 	info.props = &SPA_DICT_INIT(items, n_items);
 
@@ -324,7 +394,7 @@ static int impl_add_listener(void *object,
 
 	if (profile) {
 		for (i = 0; i < profile->n_devices; i++)
-			emit_node(this, profile->devices[i]);
+			emit_node(this, profile, profile->devices[i]);
 	}
 
 	spa_hook_list_join(&this->hooks, &save);
@@ -404,8 +474,25 @@ static struct spa_pod *build_profile(struct spa_pod_builder *b, uint32_t id,
 	return spa_pod_builder_pop(b, &f[0]);
 }
 
+/* A 5.1 encoder on a stereo output gives the node more channels than the
+ * device has; report the volumes in the node's layout. */
+static uint32_t device_volume_map(struct acp_device *dev, uint32_t *map)
+{
+	const struct acp_encoder *encoder = acp_device_get_encoder(dev);
+	struct spa_audio_layout_info layout;
+
+	if (encoder != NULL && encoder->channels != dev->format.channels &&
+	    spa_audio_layout_info_parse_name(&layout, sizeof(layout), encoder->layout) > 0) {
+		memcpy(map, layout.position, layout.n_channels * sizeof(uint32_t));
+		return layout.n_channels;
+	}
+	memcpy(map, dev->format.map, dev->format.channels * sizeof(uint32_t));
+	return dev->format.channels;
+}
+
 static struct spa_pod *build_route(struct spa_pod_builder *b, uint32_t id,
-	struct acp_port *p, struct acp_device *dev, uint32_t profile)
+	struct acp_port *p, struct acp_device *dev,
+	uint32_t profile)
 {
 	struct spa_pod_frame f[2];
 	const struct acp_dict_item *item;
@@ -462,7 +549,8 @@ static struct spa_pod *build_route(struct spa_pod_builder *b, uint32_t id,
 			spa_pod_builder_int(b, p->profiles[i]->index);
 	spa_pod_builder_pop(b, &f[1]);
 	if (dev != NULL) {
-		uint32_t channels = dev->format.channels;
+		uint32_t map[MAX_CHANNELS];
+		uint32_t channels = device_volume_map(dev, map);
 		float volumes[channels];
 		float soft_volumes[channels];
 		bool mute;
@@ -497,7 +585,7 @@ static struct spa_pod *build_route(struct spa_pod_builder *b, uint32_t id,
 
 		spa_pod_builder_prop(b, SPA_PROP_channelMap, 0);
 		spa_pod_builder_array(b, sizeof(uint32_t), SPA_TYPE_Id,
-				channels, dev->format.map);
+				channels, map);
 
 		spa_pod_builder_prop(b, SPA_PROP_softVolumes, 0);
 		spa_pod_builder_array(b, sizeof(float), SPA_TYPE_Float,
@@ -867,7 +955,9 @@ static int impl_set_param(void *object,
 			spa_log_warn(this->log, "unknown profile %s", name);
 			return -EINVAL;
 		}
-		acp_card_set_profile(this->card, idx, save ? ACP_PROFILE_SAVE : 0);
+		if ((res = acp_card_set_profile(this->card, idx,
+				save ? ACP_PROFILE_SAVE : 0)) < 0)
+			return res;
 		emit_info(this, false);
 		break;
 	}
@@ -950,6 +1040,12 @@ static bool has_device(struct acp_card_profile *pr, uint32_t index)
 	return false;
 }
 
+static bool encodes_device(struct acp_card_profile *pr, uint32_t index)
+{
+	return (pr->flags & ACP_PROFILE_ENCODER) && pr->encoder != NULL &&
+			pr->encoder_device != NULL && pr->encoder_device->index == index;
+}
+
 static void card_profile_changed(void *data, uint32_t old_index, uint32_t new_index)
 {
 	struct impl *this = data;
@@ -966,12 +1062,14 @@ static void card_profile_changed(void *data, uint32_t old_index, uint32_t new_in
 	if (old_index != new_index) {
 		for (i = 0; i < op->n_devices; i++) {
 			uint32_t index = op->devices[i]->index;
-			if (has_device(np, index))
+			if (has_device(np, index) &&
+			    encodes_device(op, index) == encodes_device(np, index) &&
+			    (!encodes_device(op, index) || op->encoder == np->encoder))
 				continue;
 			spa_device_emit_object_info(&this->hooks, index, NULL);
 		}
 		for (i = 0; i < np->n_devices; i++) {
-			emit_node(this, np->devices[i]);
+			emit_node(this, np, np->devices[i]);
 		}
 		setup_sources(this);
 
@@ -1008,8 +1106,21 @@ static void card_port_changed(void *data, uint32_t old_index, uint32_t new_index
 	struct acp_port *op = card->ports[old_index];
 	struct acp_port *np = card->ports[new_index];
 
+	uint32_t i;
+
 	spa_log_info(this->log, "card port changed from %s to %s",
 			op->name, np->name);
+
+	/* a new channel layout needs a new node */
+	for (i = 0; i < np->n_devices; i++) {
+		struct acp_device *d = np->devices[i];
+
+		if (!(d->flags & ACP_DEVICE_FORMAT_CHANGED))
+			continue;
+		d->flags &= ~ACP_DEVICE_FORMAT_CHANGED;
+		if (d->flags & ACP_DEVICE_ACTIVE)
+			emit_node(this, card->profiles[card->active_profile_index], d);
+	}
 
 	this->info.change_mask |= SPA_DEVICE_CHANGE_MASK_PARAMS;
 	this->params[IDX_Route].user++;
@@ -1063,7 +1174,8 @@ static void on_volume_changed(void *data, struct acp_device *dev)
 	uint8_t buffer[4096];
 	struct spa_pod_builder b = { 0 };
 	struct spa_pod_frame f[1];
-	uint32_t n_volume = dev->format.channels;
+	uint32_t map[MAX_CHANNELS];
+	uint32_t n_volume = device_volume_map(dev, map);
 	float volume[n_volume];
 	float soft_volume[n_volume];
 
@@ -1087,8 +1199,7 @@ static void on_volume_changed(void *data, struct acp_device *dev)
 			SPA_PROP_channelVolumes, SPA_POD_Array(sizeof(float),
 						SPA_TYPE_Float, n_volume, volume),
 			SPA_PROP_channelMap, SPA_POD_Array(sizeof(uint32_t),
-						SPA_TYPE_Id, dev->format.channels,
-						dev->format.map),
+						SPA_TYPE_Id, n_volume, map),
 			SPA_PROP_softVolumes, SPA_POD_Array(sizeof(float),
 						SPA_TYPE_Float, n_volume, soft_volume));
 	event = (struct spa_event *)spa_pod_builder_pop(&b, &f[0]);

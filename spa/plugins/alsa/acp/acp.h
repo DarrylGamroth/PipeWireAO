@@ -184,6 +184,16 @@ const char *acp_available_str(enum acp_available status);
 
 struct acp_device;
 
+struct acp_encoder {
+	const char *name;		/**< AudioAdapter encoder selector and profile-name prefix. */
+	const char *description;	/**< Encoder profiles add the port description after it. */
+	const char *layout;		/**< AudioAdapter input layout. */
+	const char *position;		/**< SPA audio.position array. */
+	uint32_t iec958_codec;		/**< One of enum spa_audio_iec958_codec. */
+	uint32_t channels;
+	uint32_t rate;
+};
+
 struct acp_card_events {
 #define ACP_VERSION_CARD_EVENTS	0
 	uint32_t version;
@@ -235,6 +245,7 @@ struct acp_device {
 #define ACP_DEVICE_UCM_DEVICE	(1<<3)
 #define ACP_DEVICE_IEC958	(1<<4)
 #define ACP_DEVICE_HIDDEN	(1<<5)
+#define ACP_DEVICE_FORMAT_CHANGED	(1<<6)
 	uint32_t flags;
 
 	const char *name;
@@ -255,6 +266,9 @@ struct acp_device {
 	int64_t latency_ns;
 	uint32_t codecs[32];
 	uint32_t n_codecs;
+
+	const struct acp_encoder *encoder;
+	const char *encoder_alsa_path;
 };
 
 struct acp_card_profile {
@@ -264,6 +278,7 @@ struct acp_card_profile {
 #define ACP_PROFILE_SAVE	(1<<2)		/* if the profile needs saving */
 #define ACP_PROFILE_PRO		(1<<3)		/* the Pro profile */
 #define ACP_PROFILE_HIDDEN	(1<<4)		/* don't show the profile */
+#define ACP_PROFILE_ENCODER	(1<<5)		/* encoder profile */
 	uint32_t flags;
 
 	const char *name;
@@ -274,6 +289,12 @@ struct acp_card_profile {
 
 	uint32_t n_devices;
 	struct acp_device **devices;
+
+	const struct acp_encoder *encoder;	/* Codec-specific encoder profile properties. */
+	struct acp_device *encoder_device;	/* ALSA playback device belonging to the selected HDMI output. */
+	struct acp_port *encoder_port;		/* HDMI port whose ELD provides codec capability information. */
+	struct acp_card_profile *encoder_fallback; /* PCM profile restored if the encoder becomes unavailable. */
+	const char *encoder_alsa_path;		/* ALSA hdmi: endpoint used for IEC61937 output. */
 };
 
 struct acp_card {
@@ -314,6 +335,7 @@ int acp_card_set_profile(struct acp_card *card, uint32_t profile_index, uint32_t
 uint32_t acp_device_find_best_port_index(struct acp_device *dev, const char *name);
 int acp_device_set_port(struct acp_device *dev, uint32_t port_index, uint32_t flags);
 
+const struct acp_encoder *acp_device_get_encoder(struct acp_device *dev);
 int acp_device_set_volume(struct acp_device *dev, const float *volume, uint32_t n_volume);
 int acp_device_get_soft_volume(struct acp_device *dev, float *volume, uint32_t n_volume);
 int acp_device_get_volume(struct acp_device *dev, float *volume, uint32_t n_volume);
@@ -328,9 +350,6 @@ typedef void (*acp_log_func) (void *data,
 
 void acp_set_log_func(acp_log_func, void *data);
 void acp_set_log_level(int level);
-
-void acp_iec958_codecs_to_json(const uint32_t *codecs, size_t n_codecs, char *buf, size_t maxsize);
-size_t acp_iec958_codecs_from_json(const char *str, uint32_t *codecs, size_t max_codecs);
 
 #ifdef __cplusplus
 }

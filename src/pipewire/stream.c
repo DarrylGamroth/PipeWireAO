@@ -1086,7 +1086,8 @@ static int impl_port_reuse_buffer(void *object, uint32_t port_id, uint32_t buffe
 	if (buffer_id >= d->n_buffers)
 		return -EINVAL;
 	pw_log_trace("%p: recycle buffer %d", d, buffer_id);
-	queue_push(d, &d->queued, &d->buffers[buffer_id]);
+	queue_push(d, d->direction == SPA_DIRECTION_OUTPUT ? &d->dequeued : &d->queued,
+			&d->buffers[buffer_id]);
 	return 0;
 }
 
@@ -2566,7 +2567,8 @@ struct pw_buffer *pw_stream_dequeue_buffer(struct pw_stream *stream)
 	    stream->node->output_mode == OUTPUT_MODE_RELIABLE) {
 		struct spa_io_buffers *io = impl->io;
 
-		if (!queue_is_empty(impl, &impl->queued) || io->status == SPA_STATUS_HAVE_DATA) {
+		if (!queue_is_empty(impl, &impl->queued) ||
+		    (io != NULL && io->status == SPA_STATUS_HAVE_DATA)) {
 			errno = EAGAIN;
 			return NULL;
 		}
@@ -2708,8 +2710,12 @@ do_flush(struct spa_loop *loop,
 	}
 	do {
 		b = queue_pop(impl, from);
-		if (b != NULL)
+		if (b != NULL) {
+			/* recycled input buffers are no longer busy, as in clear_buffers() */
+			if (impl->direction == SPA_DIRECTION_INPUT && b->busy)
+				SPA_ATOMIC_DEC(b->busy->count);
 			queue_push(impl, to, b);
+		}
 	}
 	while (b);
 

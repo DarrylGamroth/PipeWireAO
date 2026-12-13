@@ -62,7 +62,16 @@ struct fd_map {
 };
 
 struct globals {
-	struct fops old_fops;
+	struct {
+		int (*openat)(int dirfd, const char *path, int oflag, mode_t mode);
+		int (*dup)(int oldfd);
+		int (*close)(int fd);
+		int (*ioctl)(int fd, unsigned long request, void *arg);
+		int (*ioctl_time64)(int fd, unsigned long request, void *arg);
+		void *(*mmap)(void *addr, size_t length, int prot,
+				int flags, int fd, off64_t offset);
+		int (*munmap)(void *addr, size_t length);
+	} old_fops;
 
 	pthread_mutex_t lock;
 	struct pw_array fd_maps;
@@ -70,7 +79,11 @@ struct globals {
 	uint32_t dev_map[MAX_DEV];
 };
 
-static struct globals globals;
+static struct globals globals = {
+	.lock = PTHREAD_MUTEX_INITIALIZER,
+	.file_maps = PW_ARRAY_INIT(1024),
+	.fd_maps = PW_ARRAY_INIT(256),
+};
 
 struct global;
 
@@ -91,7 +104,6 @@ struct file {
 	uint32_t dev_id;
 	uint32_t serial;
 
-	struct pw_properties *props;
 	struct pw_thread_loop *loop;
 	struct pw_loop *l;
 	struct pw_context *context;
@@ -178,6 +190,35 @@ struct param {
 	int32_t seq;
 	struct spa_pod *param;
 };
+
+static void initialize_globals(void)
+{
+	globals.old_fops.openat = dlsym(RTLD_NEXT, "openat64");
+	if (globals.old_fops.openat == NULL)	/* no LFS variant, off_t is 64 bits */
+		globals.old_fops.openat = dlsym(RTLD_NEXT, "openat");
+	globals.old_fops.dup = dlsym(RTLD_NEXT, "dup");
+	globals.old_fops.close = dlsym(RTLD_NEXT, "close");
+	globals.old_fops.ioctl = dlsym(RTLD_NEXT, "ioctl");
+	globals.old_fops.ioctl_time64 = dlsym(RTLD_NEXT, "__ioctl_time64");
+	globals.old_fops.mmap = dlsym(RTLD_NEXT, "mmap64");
+	if (globals.old_fops.mmap == NULL)
+		globals.old_fops.mmap = dlsym(RTLD_NEXT, "mmap");
+	globals.old_fops.munmap = dlsym(RTLD_NEXT, "munmap");
+	/* NOTE:
+	 * We avoid calling pw_init() here (constructor/early init path) because
+	 * that can deadlock in certain host processes (e.g. Zoom >= 5.0) when
+	 * the preload causes PipeWire initialisation to run too early.
+	 *
+	 * PipeWire initialisation (pw_init + PW_LOG_TOPIC_INIT) is deferred
+	 * to ensure it runs on-demand in the first actual V4L2 open call.
+	 */
+}
+
+static void initialize(void)
+{
+	static pthread_once_t initialized = PTHREAD_ONCE_INIT;
+	pthread_once(&initialized, initialize_globals);
+}
 
 static uint32_t clear_params(struct spa_list *param_list, uint32_t id)
 {
@@ -775,8 +816,10 @@ static int do_dup(int oldfd, uint32_t flags)
 	return res;
 }
 
-static int v4l2_dup(int oldfd)
+int pw_v4l2_dup(int oldfd)
 {
+	initialize();
+
 	return do_dup(oldfd, FD_MAP_DUP);
 }
 
@@ -793,13 +836,16 @@ static void ensure_pipewire_init(void)
 	pthread_once(&pipewire_once, pipewire_init_func);
 }
 
-static int v4l2_openat(int dirfd, const char *path, int oflag, mode_t mode)
+int pw_v4l2_openat(int dirfd, const char *path, int oflag, mode_t mode)
 {
 	int res, flags;
 	struct file *file;
 	bool passthrough = true;
 	uint32_t dev_id = SPA_ID_INVALID;
 	char *real_path;
+	spa_autoptr(pw_properties) props = NULL;
+
+	initialize();
 
 	real_path = realpath(path, NULL);
 	if (!real_path)
@@ -834,7 +880,7 @@ static int v4l2_openat(int dirfd, const char *path, int oflag, mode_t mode)
 		goto error;
 
 	file->dev_id = dev_id;
-	file->props = pw_properties_new(
+	props = pw_properties_new(
 			PW_KEY_CLIENT_API, "v4l2",
 			NULL);
 	file->loop = pw_thread_loop_new("v4l2", NULL);
@@ -843,7 +889,7 @@ static int v4l2_openat(int dirfd, const char *path, int oflag, mode_t mode)
 
 	file->l = pw_thread_loop_get_loop(file->loop);
 	file->context = pw_context_new(file->l,
-			pw_properties_copy(file->props), 0);
+			pw_properties_copy(props), 0);
 	if (file->context == NULL)
 		goto error;
 
@@ -852,7 +898,7 @@ static int v4l2_openat(int dirfd, const char *path, int oflag, mode_t mode)
 	pw_thread_loop_lock(file->loop);
 
 	file->core = pw_context_connect(file->context,
-			pw_properties_copy(file->props), 0);
+			pw_properties_copy(props), 0);
 	if (file->core == NULL)
 		goto error_unlock;
 
@@ -913,9 +959,11 @@ error:
 	return -1;
 }
 
-static int v4l2_close(int fd)
+int pw_v4l2_close(int fd)
 {
 	struct file *file;
+
+	initialize();
 
 	if ((file = remove_fd_map(fd)) == NULL)
 		return globals.old_fops.close(fd);
@@ -2459,14 +2507,9 @@ static int vidioc_s_ctrl(struct file *file, struct v4l2_control *arg)
 	return 0;
 }
 
-static int v4l2_ioctl(int fd, unsigned long int request, void *arg)
+static int do_ioctl(struct file *file, uint32_t flags, int fd, unsigned long request, void *arg)
 {
 	int res;
-	struct file *file;
-	uint32_t flags;
-
-	if ((file = find_file(fd, &flags)) == NULL)
-		return globals.old_fops.ioctl(fd, request, arg);
 
 #if defined(_IOC_DIR)
 	if (arg == NULL && (_IOC_DIR(request) & (_IOC_WRITE | _IOC_READ))) {
@@ -2566,7 +2609,33 @@ done:
 	return res;
 }
 
-static void *v4l2_mmap(void *addr, size_t length, int prot,
+int pw_v4l2_ioctl(int fd, unsigned long int request, void *arg)
+{
+	struct file *file;
+	uint32_t flags;
+
+	initialize();
+
+	if ((file = find_file(fd, &flags)) == NULL)
+		return globals.old_fops.ioctl(fd, request, arg);
+
+	return do_ioctl(file, flags, fd, request, arg);
+}
+
+int pw_v4l2_ioctl_time64(int fd, unsigned long int request, void *arg)
+{
+	struct file *file;
+	uint32_t flags;
+
+	initialize();
+
+	if ((file = find_file(fd, &flags)) == NULL)
+		return globals.old_fops.ioctl_time64(fd, request, arg);
+
+	return do_ioctl(file, flags, fd, request, arg);
+}
+
+void *pw_v4l2_mmap(void *addr, size_t length, int prot,
 			int flags, int fd, off64_t offset)
 {
 	void *res;
@@ -2576,6 +2645,8 @@ static void *v4l2_mmap(void *addr, size_t length, int prot,
 	struct buffer *buf;
 	struct spa_data *data;
 	uint32_t fl;
+
+	initialize();
 
 	if ((file = find_file(fd, &fl)) == NULL)
 		return globals.old_fops.mmap(addr, length, prot, flags, fd, offset);
@@ -2626,13 +2697,15 @@ error_unlock:
 	return res;
 }
 
-static int v4l2_munmap(void *addr, size_t length)
+int pw_v4l2_munmap(void *addr, size_t length)
 {
 	int res;
 	struct buffer_map *bmap;
 	struct buffer *buf;
 	struct file *file;
 	struct spa_data *data;
+
+	initialize();
 
 	if ((file = remove_file_map(addr)) == NULL)
 		return globals.old_fops.munmap(addr, length);
@@ -2662,45 +2735,4 @@ exit_unlock:
 	pw_thread_loop_unlock(file->loop);
 
 	return res;
-}
-
-const struct fops fops = {
-	.openat = v4l2_openat,
-	.dup = v4l2_dup,
-	.close = v4l2_close,
-	.ioctl = v4l2_ioctl,
-	.mmap = v4l2_mmap,
-	.munmap = v4l2_munmap,
-};
-
-static void initialize(void)
-{
-	globals.old_fops.openat = dlsym(RTLD_NEXT, "openat64");
-	if (globals.old_fops.openat == NULL)	/* no LFS variant, off_t is 64 bits */
-		globals.old_fops.openat = dlsym(RTLD_NEXT, "openat");
-	globals.old_fops.dup = dlsym(RTLD_NEXT, "dup");
-	globals.old_fops.close = dlsym(RTLD_NEXT, "close");
-	globals.old_fops.ioctl = dlsym(RTLD_NEXT, "ioctl");
-	globals.old_fops.mmap = dlsym(RTLD_NEXT, "mmap64");
-	if (globals.old_fops.mmap == NULL)
-		globals.old_fops.mmap = dlsym(RTLD_NEXT, "mmap");
-	globals.old_fops.munmap = dlsym(RTLD_NEXT, "munmap");
-	/* NOTE:
-	 * We avoid calling pw_init() here (constructor/early init path) because
-	 * that can deadlock in certain host processes (e.g. Zoom >= 5.0) when
-	 * the preload causes PipeWire initialisation to run too early.
-	 *
-	 * PipeWire initialisation (pw_init + PW_LOG_TOPIC_INIT) is deferred
-	 * to ensure it runs on-demand in the first actual V4L2 open call.
-	 */
-	pthread_mutex_init(&globals.lock, NULL);
-	pw_array_init(&globals.file_maps, 1024);
-	pw_array_init(&globals.fd_maps, 256);
-}
-
-const struct fops *get_fops(void)
-{
-	static pthread_once_t initialized = PTHREAD_ONCE_INIT;
-        pthread_once(&initialized, initialize);
-	return &fops;
 }

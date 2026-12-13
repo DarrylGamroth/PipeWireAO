@@ -448,6 +448,10 @@ manager should not fall back to linking it to the default target.
 @PAR@ node-prop  node.dont-move = false
 Whether the node target may be changed using metadata.
 
+@PAR@ node-prop  node.follow-default-target = true
+Whether a node whose explicit target is the default follows the default when it changes. Unlike
+node.dont-move, the target can be changed by metadata.
+
 @PAR@ node-prop  node.passive = false
 \parblock
 This can be used to configure the port.passive property for all ports of this node.
@@ -916,6 +920,10 @@ Enable or disable UCM for all devices. Default: unset.
 Expose the ALSA card even if it is busy/in use. Default false. This can be useful when some
 of the PCMs are in use by other applications but the other free PCMs should still be exposed.
 
+@PAR@ monitor-prop  alsa.udev.require-sound-initialized = true  # boolean
+Require the `SOUND_INITIALIZED` uevent property before exposing an ALSA card.
+Set this to `false` on systems not running udev, such as mdevd with libudev-zero.
+
 ## Device properties
 
 @PAR@ device-prop  api.alsa.path    # string
@@ -986,6 +994,10 @@ some devices.
 \parblock
 \copydoc SPA_KEY_API_ALSA_SPLIT_ENABLE
 \endparblock
+
+@PAR@ device-prop api.acp.enable-encoder-profiles = true  # boolean
+Enable AC-3 and DTS encoder profiles for supported HDMI and S/PDIF ports.
+Requires audioconvert with FFmpeg support. This does not affect passthrough.
 
 @PAR@ device-prop api.acp.disable-pro-audio = false  # boolean
 Disable the "Pro Audio" profile for this device.
@@ -1116,6 +1128,11 @@ UNDOCUMENTED
 @PAR@ node-prop  iec958.codecs    # JSON array of string
 Enable only specific IEC958 codecs. This can be used to disable some codecs the hardware supports.
 Available values: PCM, AC3, DTS, MPEG, MPEG2-AAC, EAC3, TRUEHD, DTSHD
+
+@PAR@ node-prop  iec958.bitrate    # integer
+Bit rate in bits per second of the AC-3 or DTS encoder.
+The defaults are 192000 for stereo AC-3 and 512000 for 5.1 AC-3, and 512000
+for stereo and 1411200 for 5.1 DTS.
 
 @PAR@ device-prop  api.alsa.split.parent    # boolean
 \parblock
@@ -1419,6 +1436,8 @@ lower fixed value if audio is unstable.
 @PAR@ device-prop  bluez5.a2dp.aac.bitratemode = 0   # integer
 AAC variable bitrate mode.
 Available values: 0 (cbr, default), 1-5 (quality level)
+
+Only used with the FDK-AAC encoder. The FAAC encoder always uses CBR.
 
 @PAR@ device-prop  bluez5.a2dp.opus.pro.application = "audio"   # string
 PipeWire Opus Pro Audio encoding mode: audio, voip, lowdelay

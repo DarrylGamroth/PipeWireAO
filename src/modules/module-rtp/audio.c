@@ -2,6 +2,11 @@
 /* SPDX-FileCopyrightText: Copyright © 2022 Wim Taymans <wim.taymans@gmail.com> */
 /* SPDX-License-Identifier: MIT */
 
+#define CONCEAL_FIT_MS		10
+#define CONCEAL_CROSSFADE_MS	1
+#define CONCEAL_FADE_AFTER_MS	10
+#define CONCEAL_MAX_MS		60
+
 static inline uint64_t scale_u64(uint64_t val, uint32_t num, uint32_t denom)
 {
 #if 0
@@ -25,11 +30,63 @@ static uint32_t audio_packet_duration(struct rtp_stream *impl, const struct rtp_
 	return (p->size - p->hlen) / impl->stride;
 }
 
+static float audio_conceal_gain(struct rtp_stream *impl, uint32_t pos)
+{
+	const uint32_t fade_after = impl->rate * CONCEAL_FADE_AFTER_MS / 1000;
+	const uint32_t max = impl->rate * CONCEAL_MAX_MS / 1000;
+
+	if (pos < fade_after)
+		return 1.0f;
+	if (pos >= max)
+		return 0.0f;
+	return (float)(max - pos) / (max - fade_after);
+}
+
+static void audio_conceal_crossfade(struct rtp_stream *impl, struct rtp_packet *p)
+{
+	const struct rtp_format_info *fmt = impl->rtp_format_info;
+	const uint32_t len = impl->rate * CONCEAL_CROSSFADE_MS / 1000;
+	const uint32_t done = impl->plc->next_ts - impl->plc->end_ts;
+	const int32_t offs = rtp_timestamp_delta(impl->plc->next_ts, p->timestamp);
+
+	if (fmt->to_float == NULL || fmt->from_float == NULL ||
+	    done >= len || offs < 0 || (uint32_t)offs >= p->duration)
+		return;
+
+	if (p->decoded != p->tmp) {
+		if (p->decoded_len > p->tmp_size)
+			return;
+		memcpy(p->tmp, p->decoded, p->decoded_len);
+		p->decoded = p->tmp;
+	}
+
+	const uint32_t channels = impl->stream_info.info.raw.channels;
+	const uint32_t num = SPA_MIN(p->duration - offs, len - done);
+	for (uint32_t c = 0; c < channels; c++) {
+		for (uint32_t n, j = 0; j < num; j += n) {
+			float tmp[512];
+			n = SPA_MIN(num - j, SPA_N_ELEMENTS(tmp));
+			void *chunk = SPA_PTROFF(p->decoded, ((offs + j) * channels + c) * fmt->size, void);
+			fmt->to_float(chunk, channels, tmp, n);
+			for (uint32_t i = 0; i < n; i++) {
+				const float w = (float)(done + j + i + 1) / (len + 1);
+				const uint32_t pos = impl->plc->next_ts - impl->plc->start_ts;
+				const float g = audio_conceal_gain(impl, pos + j + i);
+				tmp[i] = tmp[i] * w + (1.0f - w) *
+					(g > 0.0f ? spa_burg_pred_next(&impl->plc->ch[c].pred) * g : 0.0f);
+			}
+			fmt->from_float(tmp, channels, chunk, n);
+		}
+	}
+	impl->plc->next_ts += num;
+}
+
 static int audio_packet_decode(struct rtp_stream *impl, struct rtp_packet *p)
 {
 	p->decoded = SPA_PTROFF(p->data, p->hlen, void);
 	p->decoded_len = p->size - p->hlen;
 	p->duration = p->decoded_len / impl->stride;
+	audio_conceal_crossfade(impl, p);
 	return 0;
 }
 
@@ -38,6 +95,7 @@ static int audio_packet_conceal(struct rtp_stream *impl, const struct rtp_packet
 {
 	const struct rtp_format_info *fmt = impl->rtp_format_info;
 	const uint32_t channels = impl->stream_info.info.raw.channels;
+	const uint32_t cap = impl->rate * CONCEAL_MAX_MS / 1000;
 	float tmp[512];
 
 	if (fmt->to_float == NULL || fmt->from_float == NULL)
@@ -55,31 +113,55 @@ static int audio_packet_conceal(struct rtp_stream *impl, const struct rtp_packet
 
 		pw_log_info("conceal seq %u-%u from %u", (uint16_t)(last->seq + 1),
 				(uint16_t)(next->seq - 1), timestamp);
+		impl->plc->start_ts = last->timestamp + duration;
 
+		const uint32_t max = SPA_MAX(impl->rate * CONCEAL_FIT_MS / 1000, 256u);
+		/* walk backwards from last until we have `max` samples or encounter a discontinuity */
+		uint32_t len = duration;
+		const struct rtp_packet *p = last;
+		while (len < max && p->link.prev != &impl->queued) {
+			const struct rtp_packet *prev = spa_list_prev(p, link);
+			const uint32_t d = audio_packet_duration(impl, prev);
+			if (rtp_seqnum_delta(p->seq, prev->seq) != 1 || prev->timestamp + d != p->timestamp)
+				break;
+			len += d;
+			p = prev;
+		}
+		len = SPA_MIN(len, max);
+
+		float hist[SPA_MAX(len, 1u)];
 		for (uint32_t c = 0; c < channels; c++) {
-			const uint8_t *s = SPA_PTROFF(last->data, last->hlen, uint8_t);
-			const uint32_t n_samp = SPA_MIN(512u, duration);
-			fmt->to_float(&s[((duration - n_samp) * channels + c) * fmt->size],
-					channels, tmp, n_samp);
-			spa_burg_pred_fit(&impl->plc->ch[c].pred, tmp, n_samp, 0.98,
+			p = last;
+			for (uint32_t pos = len; pos > 0; p = spa_list_prev(p, link)) {
+				const uint8_t *s = SPA_PTROFF(p->data, p->hlen, uint8_t);
+				const uint32_t d = audio_packet_duration(impl, p);
+				const uint32_t n = SPA_MIN(d, pos);
+				pos -= n;
+				fmt->to_float(&s[((d - n) * channels + c) * fmt->size], channels, &hist[pos], n);
+			}
+			spa_burg_pred_fit(&impl->plc->ch[c].pred, hist, len, 0.98,
 					impl->plc->ch[c].state, impl->plc->ch[c].coef,
-					SPA_MIN(n_samp / 4, SPA_N_ELEMENTS(impl->plc->ch[c].coef)));
+					SPA_MIN(len / 4, SPA_N_ELEMENTS(impl->plc->ch[c].coef)));
 
 			const uint32_t skip = SPA_MAX(rtp_timestamp_delta(timestamp, last->timestamp + duration), 0);
-			for (uint32_t i = 0; i < skip; i++)
+			for (uint32_t i = 0; i < SPA_MIN(skip, cap); i++)
 				spa_burg_pred_next(&impl->plc->ch[c].pred);
 		}
 	}
+	const uint32_t pos = SPA_MAX(rtp_timestamp_delta(timestamp, impl->plc->start_ts), 0);
+	const uint32_t num_pred = pos < cap ? SPA_MIN(num, cap - pos) : 0;
 	for (uint32_t c = 0; c < channels; c++) {
-		for (uint32_t n, j = 0; j < num; j += n) {
-			n = SPA_MIN(num - j, SPA_N_ELEMENTS(tmp));
+		for (uint32_t n, j = 0; j < num_pred; j += n) {
+			n = SPA_MIN(num_pred - j, SPA_N_ELEMENTS(tmp));
 			for (uint32_t i = 0; i < n; i++)
-				tmp[i] = spa_burg_pred_next(&impl->plc->ch[c].pred);
+				tmp[i] = spa_burg_pred_next(&impl->plc->ch[c].pred) *
+					audio_conceal_gain(impl, pos + j + i);
 			fmt->from_float(tmp, channels,
 					SPA_PTROFF(dst, (j * channels + c) * fmt->size, void), n);
 		}
 	}
-	impl->plc->next_ts = timestamp + num;
+	memset(SPA_PTROFF(dst, num_pred * impl->stride, void), 0, (num - num_pred) * impl->stride);
+	impl->plc->end_ts = impl->plc->next_ts = timestamp + num;
 	impl->plc->fitted = impl->plc->next_ts != next->timestamp;
 	return 0;
 }

@@ -75,6 +75,30 @@ test('test-client',
                link_with: pwtest_lib)
 )
 
+test('test-stream-reuse',
+    executable('test-stream-reuse',
+               'test-stream-reuse.c',
+               include_directories: pwtest_inc,
+               dependencies: [ spa_dep ],
+               link_with: pwtest_lib)
+)
+
+test('test-stream-dequeue',
+    executable('test-stream-dequeue',
+               'test-stream-dequeue.c',
+               include_directories: pwtest_inc,
+               dependencies: [ spa_dep ],
+               link_with: pwtest_lib)
+)
+
+test('test-stream-busy',
+    executable('test-stream-busy',
+               'test-stream-busy.c',
+               include_directories: pwtest_inc,
+               dependencies: [ spa_dep ],
+               link_with: pwtest_lib)
+)
+
 test('test-loop',
     executable('test-loop',
                'test-loop.c',
@@ -108,6 +132,16 @@ test('test-support',
                dependencies: [spa_dep, systemd_dep, spa_support_dep, spa_journal_dep],
                link_with: [pwtest_lib])
 )
+
+if get_option('videotestsrc').allowed()
+test('test-videotestsrc',
+    executable('test-videotestsrc',
+               'test-videotestsrc.c',
+               include_directories: pwtest_inc,
+               dependencies: [ spa_dep ],
+               link_with: pwtest_lib)
+)
+endif
 endif
 test('test-spa',
     executable('test-spa',
