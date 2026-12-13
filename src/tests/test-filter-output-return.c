@@ -25,6 +25,155 @@ int pw_impl_node_trigger(struct pw_impl_node *node SPA_UNUSED)
 	return -ENOTSUP;
 }
 
+static bool waiting;
+static unsigned finished;
+
+void pw_impl_node_defer_completion(struct pw_impl_node *node SPA_UNUSED)
+{
+	waiting = true;
+}
+
+bool pw_impl_node_completion_current(struct pw_impl_node *node SPA_UNUSED)
+{
+	return waiting;
+}
+
+void pw_impl_node_complete(struct pw_impl_node *node SPA_UNUSED, int status)
+{
+	spa_assert(waiting && status == SPA_STATUS_NEED_DATA);
+	waiting = false;
+	finished++;
+}
+
+static void test_timeout(void)
+{
+	struct filter filter = { 0 };
+	struct completion *c = &filter.completion;
+	struct pw_impl_node node = { 0 };
+	struct pw_node_activation follower = { .driver_id = 42, .active_driver_id = 42 };
+
+	filter.this.node = &node;
+	node.rt.target.activation = &follower;
+	c->driver_id = 42;
+	atomic_init(&c->generation, 1);
+	atomic_init(&c->pending, true);
+	c->waiting = true;
+	c->submitted = 1;
+	c->margin = 100;
+	c->deadline = UINT64_MAX;
+	pw_impl_node_defer_completion(NULL);
+	spa_assert(!pw_filter_can_publish(&filter.this));
+	follower.publication_window = PW_PUBLICATION_REQUESTED;
+	spa_assert(!completion_eligible(&filter.this));
+	spa_assert(!pw_filter_can_publish(&filter.this));
+	pw_node_activation_open_window(&follower);
+	follower.active_driver_id++;
+	spa_assert(!pw_filter_can_publish(&filter.this));
+	follower.active_driver_id--;
+	spa_assert(pw_filter_can_publish(&filter.this));
+	spa_assert(c->claim == &follower);
+	spa_assert(!pw_node_activation_close_window(&follower));
+	follower.publication_window = PW_PUBLICATION_OPEN;
+	c->claim = NULL;
+	spa_assert(pw_node_activation_close_window(&follower));
+	spa_assert(!pw_filter_can_publish(&filter.this));
+	pw_node_activation_open_window(&follower);
+	completion_timeout(&filter, 1);
+	spa_assert(finished == 0);
+	atomic_fetch_add(&c->generation, 1);
+	spa_assert(!pw_filter_can_publish(&filter.this));
+	c->submitted = 2;
+	c->deadline = completion_now();
+	spa_assert(!pw_filter_can_publish(&filter.this));
+	completion_timeout(&filter, 1);
+	completion_timeout(&filter, 1);
+	spa_assert(finished == 1 && c->pending && !c->waiting);
+	spa_assert(pw_node_activation_close_window(&follower));
+	/* A driver reset supersedes an outstanding deadline. The expired
+	 * cycle cannot signal its old peers during the reset. */
+	c->waiting = true;
+	waiting = true;
+	completion_timeout(&filter, 1);
+	spa_assert(finished == 1 && !c->waiting && c->pending);
+}
+
+static int arm_timer(void *data SPA_UNUSED, struct spa_source *source SPA_UNUSED,
+		struct timespec *value, struct timespec *interval SPA_UNUSED, bool absolute)
+{
+	spa_assert((value != NULL) == absolute);
+	return value && value->tv_sec == 0 ? -EIO : 0;
+}
+
+static void drained_result(void *data, bool current)
+{
+	unsigned *calls = data;
+	spa_assert(!current);
+	(*calls)++;
+}
+
+static void test_reservation(void)
+{
+	static const struct spa_loop_utils_methods methods = {
+		SPA_VERSION_LOOP_UTILS_METHODS, .update_timer = arm_timer,
+	};
+	struct spa_loop_utils utils = {
+		.iface = SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_LoopUtils,
+				SPA_VERSION_LOOP_UTILS, &methods, NULL),
+	};
+	struct pw_loop loop = { .utils = &utils };
+	struct spa_source timer = { 0 }, io = { 0 };
+	struct filter filter = { .data_loop = &loop };
+	struct pw_impl_node node = { 0 };
+	struct pw_node_activation follower = { .publication_window = PW_PUBLICATION_OPEN };
+	struct completion *c = &filter.completion;
+
+	unsigned calls = 0;
+	int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+
+	spa_assert(fd >= 0);
+	waiting = false;
+	filter.this.node = &node;
+	c->ready = drained_result;
+	c->data = &calls;
+	node.rt.target.activation = &follower;
+	c->timer = &timer;
+	c->io = &io;
+	c->processing = true;
+	c->deadline = 1;
+	spa_assert_se(pw_filter_defer(&filter.this) == -EIO);
+	spa_assert(!c->pending && !c->waiting);
+	c->deadline = completion_now() + SPA_NSEC_PER_SEC;
+	spa_assert_se(pw_filter_defer(&filter.this) == 0);
+	spa_assert(c->pending && c->waiting);
+	/* Submission can still fail synchronously in the process callback. */
+	spa_assert(!waiting);
+	pw_filter_cancel_defer(&filter.this);
+	spa_assert(!c->pending && !c->waiting);
+
+	/* The driver can stop either before reservation or after the
+	 * worker starts. Both orderings must consume the notification. */
+	for (int i = 0; i < 2; i++) {
+		follower.publication_window = i == 0 ? PW_PUBLICATION_OPEN : PW_PUBLICATION_STOPPED;
+		c->processing = true;
+		spa_assert_se(pw_filter_defer(&filter.this) == 0);
+		follower.publication_window = PW_PUBLICATION_STOPPED;
+		c->processing = false;
+		pw_impl_node_defer_completion(&node);
+		spa_assert_se(eventfd_write(fd, 1) == 0);
+		completion_ready(&filter, fd, SPA_IO_IN);
+		completion_ready(&filter, fd, SPA_IO_IN);
+		spa_assert(!c->pending && !c->waiting);
+		spa_assert(calls == (unsigned)i + 1);
+	}
+	c->processing = true;
+	follower.publication_window = PW_PUBLICATION_REQUESTED;
+	spa_assert_se(pw_filter_defer(&filter.this) == -ENOTSUP);
+	pw_node_activation_open_window(&follower);
+	spa_assert_se(pw_filter_defer(&filter.this) == 0);
+	pw_filter_cancel_defer(&filter.this);
+	close(fd);
+}
+
 struct retry_capture {
 	uint32_t requests;
 };
@@ -51,6 +200,8 @@ int main(int argc, char *argv[])
 	uint32_t index;
 
 	pw_init(&argc, &argv);
+	test_timeout();
+	test_reservation();
 	spa_hook_list_init(&filter.hooks);
 	spa_hook_list_append(&filter.hooks, &listener, &events, &capture);
 	pw_map_init(&filter.ports[SPA_DIRECTION_OUTPUT], 1, 1);

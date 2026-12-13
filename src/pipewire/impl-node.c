@@ -86,6 +86,10 @@ struct impl {
 	char *group;
 	char *link_group;
 	char *sync_group;
+	bool deferred;
+	struct spa_source *publication_retry;
+	int publication_status;
+	bool publication_pending;
 	uint32_t reliable_output_ports;	/* data-loop owned */
 };
 
@@ -276,6 +280,17 @@ static int ensure_poll_error_source(struct pw_impl_node *node)
 
 static int poll_process_node(void *data);
 static int node_ready(void *data, int status);
+
+static void retry_publication(void *data, uint64_t count SPA_UNUSED)
+{
+	struct impl *impl = data;
+
+	if (impl->publication_pending) {
+		impl->publication_pending = false;
+		node_ready(&impl->this, impl->publication_status);
+	}
+}
+
 static void flush_reliable_input_returns(struct pw_impl_node *node);
 static void flush_reliable_retry(struct pw_impl_node *node);
 
@@ -436,6 +451,13 @@ do_node_prepare(struct spa_loop *loop, bool async, uint32_t seq,
 					&this->poll_source)) < 0)
 			return res;
 	} else if (!this->remote) {
+		if (this->driver) {
+			struct impl *impl = SPA_CONTAINER_OF(this, struct impl, this);
+			impl->publication_retry = pw_loop_add_timer(this->data_loop,
+					retry_publication, impl);
+			if (!impl->publication_retry)
+				return -EIO;
+		}
 		/* clear the eventfd in case it was written to while the node was stopped */
 		res = spa_system_eventfd_read(this->rt.target.system, this->source.fd, &dummy);
 		if (SPA_UNLIKELY(res != -EAGAIN && res != 0))
@@ -511,9 +533,32 @@ do_node_unprepare(struct spa_loop *loop, bool async, uint32_t seq,
 	else if (!this->remote)
 		spa_loop_remove_source(loop, &this->source);
 
-	spa_list_for_each(t, &this->rt.target_list, link)
+	spa_list_for_each(t, &this->rt.target_list, link) {
+		/* Cancel an unclaimed result even if the follower has not
+		 * received its own pause yet. An existing claim may finish. */
+		if (this->driver_node == this &&
+		    SPA_ATOMIC_LOAD(t->activation->driver_id) == this->info.id &&
+		    SPA_ATOMIC_LOAD(t->activation->active_driver_id) == this->info.id)
+			SPA_ATOMIC_CAS(t->activation->publication_window,
+					PW_PUBLICATION_OPEN, PW_PUBLICATION_STOPPED);
 		deactivate_target(this, t, trigger);
+	}
 
+	struct impl *impl = SPA_CONTAINER_OF(this, struct impl, this);
+	if (impl->publication_retry) {
+		if (impl->publication_pending && (impl->publication_status & SPA_STATUS_HAVE_DATA)) {
+			struct pw_impl_port *port;
+
+			/* The producer staged this frame but the tee never ran.
+			 * Preserve the ID for recycling on the next process. */
+			spa_list_for_each(port, &this->rt.output_mix, rt.node_link)
+				if (port->rt.io.status == SPA_STATUS_HAVE_DATA)
+					port->rt.io.status = SPA_STATUS_NEED_DATA;
+		}
+		impl->publication_pending = false;
+		pw_loop_destroy_source(this->data_loop, impl->publication_retry);
+		impl->publication_retry = NULL;
+	}
 	this->rt.prepared = false;
 	this->row_cycle_inflight = false;
 	this->rt.reliable_retry_dispatched = false;
@@ -1145,7 +1190,7 @@ int pw_impl_node_set_io(struct pw_impl_node *this, uint32_t id, void *data, size
 	if (this->rt.position &&
 	    ((res >= 0 && !SPA_RESULT_IS_ASYNC(res)) ||
 	    this->rt.target.activation->client_version < 1))
-		this->rt.target.activation->active_driver_id = this->rt.position->clock.id;
+		SPA_ATOMIC_STORE(this->rt.target.activation->active_driver_id, this->rt.position->clock.id);
 
 	pw_log_debug("%p: set io: %s", this, spa_strerror(res));
 
@@ -1927,87 +1972,14 @@ void pw_impl_node_adjust_reliable_output_ports(struct pw_impl_node *node, int co
 	impl->reliable_output_ports += count;
 }
 
-/* The main processing entry point of a node. This is called from the data-loop and usually
- * as a result of signaling the eventfd of the node.
- *
- * This code runs on the client and the server, depending on where the node is.
- */
-static inline int process_node(void *data, uint64_t nsec)
+static int finish_node(struct pw_impl_node *this, int status)
 {
-	struct pw_impl_node *this = data;
-	struct impl *impl = SPA_CONTAINER_OF(this, struct impl, this);
-	struct pw_impl_port *p;
 	struct pw_node_activation *a = this->rt.target.activation;
 	struct spa_system *data_system = this->rt.target.system;
-	int status;
-	int row_result;
+	struct pw_impl_port *p;
+	uint64_t nsec;
 	bool was_awake;
 
-	if (!pw_node_activation_signal_time_ready(a) ||
-	    !SPA_ATOMIC_CAS(a->status,
-				PW_NODE_ACTIVATION_TRIGGERED,
-				PW_NODE_ACTIVATION_AWAKE))
-		return 0;
-	node_ready_trace_add(this, 'P', SPA_ID_INVALID,
-			PW_NODE_ACTIVATION_AWAKE, a->state[0].pending,
-			a->state[0].required);
-
-	a->awake_time = nsec;
-	pw_log_trace_fp("%p: %s-%d process remote:%u exported:%u %"PRIu64" %"PRIu64,
-			this, this->name, this->info.id, this->remote, this->exported,
-			pw_node_activation_get_signal_time(a), nsec);
-
-	/* when transport sync is not supported, just clear the flag */
-	if (SPA_UNLIKELY(!this->transport_sync))
-		a->pending_sync = false;
-
-	if (SPA_LIKELY(this->rt.prepared)) {
-		/* A poll driver already invoked its SPA process method to discover and
-		 * publish the quantum that started this cycle. Its self activation is
-		 * the graph-completion dependency, not a request to poll the source a
-		 * second time. Calling it here could consume the next quantum without
-		 * starting a corresponding cycle. */
-		if (SPA_UNLIKELY(is_poll_driver(this) && this->driving)) {
-			status = SPA_STATUS_OK;
-			goto processed;
-		}
-		spa_list_for_each(p, &this->rt.input_mix, rt.node_link)
-			if (SPA_UNLIKELY((row_result =
-				pw_impl_port_publish_row_return(p)) < 0)) {
-				status = SPA_STATUS_NEED_DATA;
-				goto processed;
-			}
-		/* process input mixers */
-		spa_list_for_each(p, &this->rt.input_mix, rt.node_link)
-			spa_node_process_fast(p->mix);
-
-		if (SPA_UNLIKELY(impl->reliable_output_ports > 0))
-			spa_list_for_each(p, &this->rt.output_mix, rt.node_link)
-				pw_impl_port_collect_reliable_output_return(p);
-
-		/* process the actual node */
-		status = spa_node_process_fast(this->node);
-		spa_list_for_each(p, &this->rt.input_mix, rt.node_link)
-			if (SPA_UNLIKELY((row_result =
-				pw_impl_port_publish_row_return(p)) < 0)) {
-				status = SPA_STATUS_NEED_DATA;
-				goto processed;
-			}
-
-		/* process output tee */
-		if (status & SPA_STATUS_HAVE_DATA) {
-			spa_list_for_each(p, &this->rt.output_mix, rt.node_link)
-				spa_node_process_fast(p->mix);
-		}
-		processed:
-		;
-	} else {
-		/* This can happen when we deactivated the node but some links are
-		 * still not shut down. We simply don't schedule the node and make
-		 * sure we trigger the peers in trigger_targets below. */
-		pw_log_debug("%p: scheduling non-active node %s", this, this->name);
-		status = SPA_STATUS_HAVE_DATA;
-	}
 	a->state[0].status = status;
 	spa_list_for_each(p, &this->rt.input_mix, rt.node_link)
 		if (p->rt.io.status != SPA_STATUS_HAVE_DATA &&
@@ -2059,6 +2031,120 @@ static inline int process_node(void *data, uint64_t nsec)
 	}
 
 	return status;
+}
+
+void pw_impl_node_defer_completion(struct pw_impl_node *node)
+{
+	struct impl *impl = SPA_CONTAINER_OF(node, struct impl, this);
+	impl->deferred = true;
+}
+
+bool pw_impl_node_completion_current(struct pw_impl_node *node)
+{
+	struct impl *impl = SPA_CONTAINER_OF(node, struct impl, this);
+	return impl->deferred && node->rt.prepared &&
+		SPA_ATOMIC_LOAD(node->rt.target.activation->status) == PW_NODE_ACTIVATION_AWAKE;
+}
+
+void pw_impl_node_complete(struct pw_impl_node *node, int status)
+{
+	struct impl *impl = SPA_CONTAINER_OF(node, struct impl, this);
+	struct pw_impl_port *p;
+
+	if (!pw_impl_node_completion_current(node))
+		return;
+	impl->deferred = false;
+	if (status & SPA_STATUS_HAVE_DATA)
+		spa_list_for_each(p, &node->rt.output_mix, rt.node_link)
+			spa_node_process_fast(p->mix);
+	finish_node(node, status);
+}
+
+/* The main processing entry point of a node. This is called from the data-loop and usually
+ * as a result of signaling the eventfd of the node.
+ *
+ * This code runs on the client and the server, depending on where the node is.
+ */
+static inline int process_node(void *data, uint64_t nsec)
+{
+	struct pw_impl_node *this = data;
+	struct impl *impl = SPA_CONTAINER_OF(this, struct impl, this);
+	struct pw_impl_port *p;
+	struct pw_node_activation *a = this->rt.target.activation;
+	int status;
+	int row_result;
+
+	if (!pw_node_activation_signal_time_ready(a) ||
+	    !SPA_ATOMIC_CAS(a->status,
+				PW_NODE_ACTIVATION_TRIGGERED,
+				PW_NODE_ACTIVATION_AWAKE))
+		return 0;
+	node_ready_trace_add(this, 'P', SPA_ID_INVALID,
+			PW_NODE_ACTIVATION_AWAKE, a->state[0].pending,
+			a->state[0].required);
+
+	a->awake_time = nsec;
+	pw_log_trace_fp("%p: %s-%d process remote:%u exported:%u %"PRIu64" %"PRIu64,
+			this, this->name, this->info.id, this->remote, this->exported,
+			pw_node_activation_get_signal_time(a), nsec);
+
+	/* when transport sync is not supported, just clear the flag */
+	if (SPA_UNLIKELY(!this->transport_sync))
+		a->pending_sync = false;
+
+	impl->deferred = false;
+	if (SPA_LIKELY(this->rt.prepared)) {
+		/* A poll driver already invoked its SPA process method to discover and
+		 * publish the quantum that started this cycle. Its self activation is
+		 * the graph-completion dependency, not a request to poll the source a
+		 * second time. Calling it here could consume the next quantum without
+		 * starting a corresponding cycle. */
+		if (SPA_UNLIKELY(is_poll_driver(this) && this->driving)) {
+			status = SPA_STATUS_OK;
+			goto processed;
+		}
+		spa_list_for_each(p, &this->rt.input_mix, rt.node_link)
+			if (SPA_UNLIKELY((row_result =
+				pw_impl_port_publish_row_return(p)) < 0)) {
+				status = SPA_STATUS_NEED_DATA;
+				goto processed;
+			}
+		/* process input mixers */
+		spa_list_for_each(p, &this->rt.input_mix, rt.node_link)
+			spa_node_process_fast(p->mix);
+
+		if (SPA_UNLIKELY(impl->reliable_output_ports > 0))
+			spa_list_for_each(p, &this->rt.output_mix, rt.node_link)
+				pw_impl_port_collect_reliable_output_return(p);
+
+		/* process the actual node */
+		status = spa_node_process_fast(this->node);
+		spa_list_for_each(p, &this->rt.input_mix, rt.node_link)
+			if (SPA_UNLIKELY((row_result =
+				pw_impl_port_publish_row_return(p)) < 0)) {
+				status = SPA_STATUS_NEED_DATA;
+				goto processed;
+			}
+
+		/* A bounded asynchronous filter finishes this same activation
+		 * on the data loop, including the tee and downstream triggers. */
+		if (SPA_UNLIKELY(impl->deferred))
+			return status;
+		/* process output tee */
+		if (status & SPA_STATUS_HAVE_DATA) {
+			spa_list_for_each(p, &this->rt.output_mix, rt.node_link)
+				spa_node_process_fast(p->mix);
+		}
+		processed:
+		;
+	} else {
+		/* This can happen when we deactivated the node but some links are
+		 * still not shut down. We simply don't schedule the node and make
+		 * sure we trigger the peers in trigger_targets below. */
+		pw_log_debug("%p: scheduling non-active node %s", this, this->name);
+		status = SPA_STATUS_HAVE_DATA;
+	}
+	return finish_node(this, status);
 }
 
 static int poll_process_node(void *data)
@@ -2720,6 +2806,42 @@ static int node_ready(void *data, int status)
 		     driver_has_source_row(node)))
 			goto retry;
 	}
+	struct impl *impl = SPA_CONTAINER_OF(node, struct impl, this);
+	/* A fresh driver callback supersedes any still scheduled retry. */
+	impl->publication_pending = false;
+	/* Close every deferred follower before changing any pending count.
+	 * Removal of a client also removes its gate from this list. */
+	spa_list_for_each(t, &driver->rt.target_list, link) {
+		if (SPA_UNLIKELY(!pw_node_activation_close_window(t->activation))) {
+			struct pw_node_target *other;
+			/* Roll back only windows closed before this target.
+			 * A request needs a successful new activation. */
+			spa_list_for_each(other, &driver->rt.target_list, link) {
+				if (other == t)
+					break;
+				SPA_ATOMIC_CAS(other->activation->publication_window,
+						PW_PUBLICATION_CLOSING, PW_PUBLICATION_OPEN);
+			}
+			if (impl->publication_retry) {
+				/* A stream may already have acknowledged the previous
+				 * trigger. Retain this one until the follower releases
+				 * its claim, without calling the source process again. */
+				struct timespec delay = { .tv_nsec = 10000 };
+				int res = pw_loop_update_timer(node->data_loop,
+						impl->publication_retry, &delay, NULL, false);
+				if (res < 0)
+					return res;
+				impl->publication_status = status;
+				impl->publication_pending = true;
+				node_ready_trace_add(node, 'B', t->id, SPA_ATOMIC_LOAD(a->status),
+						state->pending, state->required);
+				return 0;
+			}
+			if (node->row_transport)
+				goto retry;
+			return -EBUSY;
+		}
+	}
 	node->rt.reliable_retry_dispatched = false;
 	node_ready_trace_add(node, 'R', SPA_ID_INVALID,
 			SPA_ATOMIC_LOAD(a->status), state->pending, state->required);
@@ -2769,7 +2891,7 @@ again:
 				PW_NODE_ACTIVATION_FLAG_ROW_RETURN,
 				driver->row_transport);
 
-		ta->driver_id = driver->info.id;
+		SPA_ATOMIC_STORE(ta->driver_id, driver->info.id);
 retry_status:
 		node_ready_trace_add(node, 'S', id, SPA_ATOMIC_LOAD(ta->status),
 				ta->state[0].pending, ta->state[0].required);
@@ -2870,6 +2992,10 @@ retry_status:
 	a->position.clock.cycle++;
 	pw_impl_node_rt_emit_start(node);
 
+	/* Open only after every follower's previous activation was retired. */
+	spa_list_for_each(t, &driver->rt.target_list, link)
+		if (SPA_ATOMIC_LOAD(t->activation->active_driver_id) == driver->info.id)
+			pw_node_activation_open_window(t->activation);
 	/* now signal all the nodes we drive */
 	trigger_targets(node, status, nsec);
 	node_ready_trace_add(node, 'E', SPA_ID_INVALID,

@@ -259,6 +259,13 @@ int spa_fgn_graph_prepare_process_thread(struct spa_fgn_graph *graph);
 int spa_fgn_graph_deactivate(struct spa_fgn_graph *graph);
 int spa_fgn_graph_reset(struct spa_fgn_graph *graph);
 
+/** Opt in after whole-graph activation, before enabling the data loop. */
+int spa_fgn_graph_enable_async(struct spa_fgn_graph *graph, int fd);
+/** On readiness, complete the outstanding sample. The host retains all
+ * admitted output buffers until completion or irrevocable cancellation.
+ * With accept=false no output storage is accessed. */
+int spa_fgn_graph_complete(struct spa_fgn_graph *graph, bool accept);
+
 /** Nonnegative graph-process result flags. */
 enum spa_fgn_process_result {
 	SPA_FGN_PROCESS_RESULT_NONE = 0,
@@ -266,10 +273,14 @@ enum spa_fgn_process_result {
 	SPA_FGN_PROCESS_RESULT_PROPS_CHANGED = (1u << 0),
 	/** The graph or a plugin rejected the sample. Synchronized graphs publish nothing. */
 	SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED = (1u << 1),
+	/** Input staging finished. Wait for readiness before committing outputs. */
+	SPA_FGN_PROCESS_RESULT_PENDING = (1u << 2),
 };
 
 /**
- * Process one synchronous graph cycle.
+ * Process one graph cycle. With asynchronous execution enabled, PENDING
+ * releases the input loan. Retain all output buffers until graph_complete,
+ * or discard on removal. Only a successful completion permits publication.
  *
  * Returns a negative errno-style error or a mask of enum
  * spa_fgn_process_result. An inputs or outputs array may be NULL exactly when

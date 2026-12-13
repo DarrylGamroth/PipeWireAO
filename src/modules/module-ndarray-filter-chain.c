@@ -79,6 +79,10 @@ PW_LOG_TOPIC_STATIC(mod_topic, "mod." NAME);
  * cycle receives zeros; a successful graph reset clears the retained output.
  * `pipewireao.fifo-inputs=true` consumes the oldest input buffer and retains
  * it until all required buffers are available for the graph cycle.
+ * For a direct execution group, pipewireao.completion-timeout-ns and
+ * pipewireao.publication-margin-ns opt into capacity-one event-driven
+ * completion. The timeout starts at filter ingress. Use a synchronous
+ * follower, latest input and a driver supporting publication windows.
  * The module logs the resolved execution order, formats, connections, and
  * graph-owned buffer sizes once at debug log level during construction.
  * With pipewireao.run-control=true, the node connects inactive and accepts
@@ -325,6 +329,8 @@ struct impl {
 	enum pw_filter_state filter_state;
 
 	struct spa_fgn_graph *graph;
+	int completion_fd;
+	int pending_status;
 	struct spa_fraction rate;
 	struct startup_parameter *startup_parameters;
 	uint32_t n_startup_parameters;
@@ -1190,15 +1196,86 @@ static bool input_buffer_absent(const struct pw_buffer *buffer)
 		data->chunk->offset <= data->maxsize && data->chunk->size == 0;
 }
 
+static void finish_sample(struct impl *impl, int res)
+{
+	uint32_t i;
+	int feedback_res = 0;
+
+	if (res >= 0 && (impl->independent_inputs ||
+	    !(res & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED)))
+		feedback_res = commit_feedback_bridges(impl);
+	if (feedback_res < 0) {
+		/* The graph succeeded and its outputs were complete before the
+		 * feedback commit failed. Graph errors invalidate their own outputs. */
+		for (i = 0; i < impl->n_outputs; i++)
+			impl->process_outputs[i]->datas[0].chunk->size = 0;
+		res = feedback_res;
+	}
+	if (res < 0) {
+		atomic_store_explicit(&impl->process_failed, true,
+				memory_order_release);
+		impl->process_feedback_failed = feedback_res < 0;
+		if (atomic_exchange_explicit(&impl->process_error, res,
+				memory_order_acq_rel) == 0)
+			pw_loop_signal_event(impl->main_loop, impl->main_event);
+	}
+	if (res >= 0) {
+		if (res & SPA_FGN_PROCESS_RESULT_PROPS_CHANGED)
+			atomic_store_explicit(&impl->publish_after_process, true,
+					memory_order_release);
+		if (atomic_load_explicit(&impl->publish_after_process,
+				memory_order_acquire))
+			pw_loop_signal_event(impl->main_loop, impl->main_event);
+		for (i = 0; i < impl->n_inputs; i++) {
+			struct port *port = impl->inputs[i];
+			if (port != NULL &&
+			    (port->flags & SPA_FGN_PORT_FLAG_PARAMETER) &&
+			    ndarray_parameter_handoff_rearm_retry(
+					&port->parameter_handoff)) {
+				int signal_res = pw_loop_signal_event(
+						pw_thread_loop_get_loop(impl->parameter_loop),
+						impl->parameter_event);
+				if (signal_res < 0)
+					ndarray_parameter_handoff_restore_retry(
+							&port->parameter_handoff);
+			}
+		}
+	}
+	/* Queueing an output buffer publishes it. Keep the outputs for the next
+	 * sample after rejection, or until teardown after a fatal error. */
+	if (res >= 0 && (impl->independent_inputs ||
+	    !(res & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED)))
+		publish_completed_outputs(impl);
+}
+
+static void result_ready(void *data, bool current)
+{
+	struct impl *impl = data;
+	int res;
+
+	if (atomic_load_explicit(&impl->destroying, memory_order_acquire))
+		return;
+	/* The host keeps output loans across deferral. Removal invalidates
+	 * the entire set, including any private feedback, before unmapping. */
+	for (uint32_t i = 0; current && i < impl->n_outputs; i++)
+		if (impl->outputs[i] && (!impl->output_buffers[i] ||
+		    impl->output_buffers[i]->buffer != impl->process_outputs[i]))
+			current = false;
+	res = spa_fgn_graph_complete(impl->graph,
+			current && pw_filter_can_publish(impl->filter));
+	finish_sample(impl, res < 0 ? res : res | impl->pending_status);
+}
+
 static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 {
 	struct impl *impl = data;
 	bool ready = true;
 	bool have_arrival = false;
 	uint32_t i;
-	int res, feedback_res = 0;
+	int res;
 
-	if (atomic_load_explicit(&impl->process_failed, memory_order_acquire))
+	if (atomic_load_explicit(&impl->process_failed, memory_order_acquire) ||
+	    atomic_load_explicit(&impl->destroying, memory_order_acquire))
 		return;
 	if (impl->n_inputs > 0)
 		memset(impl->process_inputs, 0,
@@ -1265,7 +1342,11 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 		impl->process_inputs[bridge->input_port] = &bridge->input.buffer;
 		impl->process_outputs[bridge->output_port] = &bridge->output.buffer;
 	}
-	if (ready) {
+	/* Reserve the wakeup before submission. Every started worker needs
+	 * a completion callback even if publication is revoked. */
+	if (ready && impl->completion_fd >= 0 && (res = pw_filter_defer(impl->filter)) < 0) {
+		finish_sample(impl, res);
+	} else if (ready) {
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
 		struct fgn_process_trace_record *record = fgn_process_trace_begin(
 				&impl->process_trace,
@@ -1277,51 +1358,13 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
 		fgn_process_trace_end(&impl->process_trace, record, res);
 #endif
-		if (res >= 0 && (impl->independent_inputs ||
-		    !(res & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED)))
-			feedback_res = commit_feedback_bridges(impl);
-		if (feedback_res < 0) {
-			/* The graph succeeded and its outputs were complete before the
-			 * feedback commit failed. Graph errors invalidate their own outputs. */
-			for (i = 0; i < impl->n_outputs; i++)
-				impl->process_outputs[i]->datas[0].chunk->size = 0;
-			res = feedback_res;
+		if (res >= 0 && (res & SPA_FGN_PROCESS_RESULT_PENDING)) {
+			impl->pending_status = res & ~SPA_FGN_PROCESS_RESULT_PENDING;
+		} else {
+			if (impl->completion_fd >= 0)
+				pw_filter_cancel_defer(impl->filter);
+			finish_sample(impl, res);
 		}
-		if (res < 0) {
-			atomic_store_explicit(&impl->process_failed, true,
-					memory_order_release);
-			impl->process_feedback_failed = feedback_res < 0;
-			if (atomic_exchange_explicit(&impl->process_error, res,
-					memory_order_acq_rel) == 0)
-				pw_loop_signal_event(impl->main_loop, impl->main_event);
-		}
-		if (res >= 0) {
-			if (res & SPA_FGN_PROCESS_RESULT_PROPS_CHANGED)
-				atomic_store_explicit(&impl->publish_after_process, true,
-						memory_order_release);
-			if (atomic_load_explicit(&impl->publish_after_process,
-					memory_order_acquire))
-				pw_loop_signal_event(impl->main_loop, impl->main_event);
-			for (i = 0; i < impl->n_inputs; i++) {
-				struct port *port = impl->inputs[i];
-				if (port != NULL &&
-				    (port->flags & SPA_FGN_PORT_FLAG_PARAMETER) &&
-				    ndarray_parameter_handoff_rearm_retry(
-						&port->parameter_handoff)) {
-					int signal_res = pw_loop_signal_event(
-							pw_thread_loop_get_loop(impl->parameter_loop),
-							impl->parameter_event);
-					if (signal_res < 0)
-						ndarray_parameter_handoff_restore_retry(
-								&port->parameter_handoff);
-				}
-			}
-		}
-		/* Queueing an output buffer publishes it. Keep the outputs for the next
-		 * sample after rejection, or until teardown after a fatal error. */
-		if (res >= 0 && (impl->independent_inputs ||
-		    !(res & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED)))
-			publish_completed_outputs(impl);
 	}
 	if (ready || !impl->fifo_inputs)
 		recycle_cycle_inputs(impl);
@@ -1368,6 +1411,8 @@ static int update_graph_processing(struct impl *impl,
 			goto done;
 		}
 		res = spa_fgn_graph_activate(impl->graph);
+		if (res >= 0 && impl->completion_fd >= 0)
+			res = spa_fgn_graph_enable_async(impl->graph, impl->completion_fd);
 		data_loop = pw_filter_get_data_loop(impl->filter);
 		if (res >= 0 && data_loop == NULL)
 			res = -EIO;
@@ -1508,7 +1553,8 @@ static void filter_param_changed(void *data, void *port_data,
 					impl->last_reset_token = reset.token;
 				if (res >= 0) {
 					pthread_mutex_lock(&impl->control_lock);
-					res = spa_fgn_graph_reset(impl->graph);
+					res = pw_filter_completion_pending(impl->filter) ? -EBUSY :
+						spa_fgn_graph_reset(impl->graph);
 					if (res >= 0) {
 						reset_feedback_bridges(impl);
 						atomic_store_explicit(&impl->process_error, 0,
@@ -1874,6 +1920,8 @@ static void impl_destroy(struct impl *impl)
 		pw_thread_loop_destroy(impl->parameter_loop);
 	if (impl->graph != NULL)
 		spa_fgn_graph_free(impl->graph);
+	if (impl->completion_fd >= 0)
+		close(impl->completion_fd);
 	clear_feedback_bridges(impl);
 	clear_startup_parameters(impl);
 	if (impl->core != NULL) {
@@ -1916,12 +1964,15 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	struct impl *impl;
 	const char *graph_config, *name, *remote;
 	const char *run_control, *reset_control, *fifo_inputs;
+	const char *timeout, *margin;
+	uint64_t timeout_ns = 0, margin_ns = 0;
 	uint32_t id, i;
 	int res;
 
 	PW_LOG_TOPIC_INIT(mod_topic);
 	if ((impl = calloc(1, sizeof(*impl))) == NULL)
 		return -errno;
+	impl->completion_fd = -1;
 	impl->context = context;
 	impl->module = module;
 	impl->main_loop = pw_context_get_main_loop(context);
@@ -2029,6 +2080,14 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 			&impl->core_proxy_listener, &core_proxy_events, impl);
 	pw_core_add_listener(impl->core, &impl->core_listener, &core_events, impl);
 	impl->core_listeners_added = true;
+	timeout = pw_properties_get(properties, "pipewireao.completion-timeout-ns");
+	margin = pw_properties_get(properties, "pipewireao.publication-margin-ns");
+	if ((timeout || margin) && (!timeout || !spa_atou64(timeout, &timeout_ns, 10) ||
+	    (margin && !spa_atou64(margin, &margin_ns, 10)) ||
+	    timeout_ns <= margin_ns || impl->fifo_inputs || impl->independent_inputs)) {
+		res = -EINVAL;
+		goto error;
+	}
 	name = pw_properties_get(properties, PW_KEY_NODE_NAME);
 	pw_properties_set(properties, "filter.graph", NULL);
 	impl->filter = pw_filter_new(impl->core, name, properties);
@@ -2036,6 +2095,13 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	if (impl->filter == NULL) {
 		res = -errno;
 		goto error;
+	}
+	if (timeout_ns) {
+		res = pw_filter_enable_completion(impl->filter, timeout_ns,
+				margin_ns, result_ready, impl);
+		if (res < 0)
+			goto error;
+		impl->completion_fd = res;
 	}
 	pw_filter_add_listener(impl->filter, &impl->filter_listener,
 			&filter_events, impl);
