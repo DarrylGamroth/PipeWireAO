@@ -84,6 +84,7 @@ struct fgn_port {
 	struct fgn_port *source;
 	struct fgn_port *feedback_source;
 	bool feedback_output;
+	bool private_feedback;
 	bool retained;
 	bool camera_reference;
 	struct spa_buffer input_view;
@@ -2773,19 +2774,61 @@ int spa_fgn_graph_bind_feedback(struct spa_fgn_graph *graph,
 	return 0;
 }
 
-static bool group_node_eligible(const struct fgn_node *node)
+int spa_fgn_graph_bind_private_feedback(struct spa_fgn_graph *graph,
+		uint32_t input, uint32_t output)
 {
-	if (node->conditionally_scheduled || node->has_retained_input ||
+	int res = spa_fgn_graph_bind_feedback(graph, input, output);
+	if (res == 0)
+		graph->outputs[output]->private_feedback = true;
+	return res;
+}
+
+static bool group_node_eligible(const struct fgn_node *node, bool progressive, bool root)
+{
+	if (node->conditionally_scheduled != (progressive && !root) || node->has_retained_input ||
 	    node->reports_measurement || node->measurement_source != NULL)
 		return false;
 	for (uint32_t i = 0; i < node->n_outputs; i++)
-		if (node->outputs[i]->info->flags & SPA_FGN_PORT_FLAG_CONDITIONAL)
+		if (!!(node->outputs[i]->info->flags & SPA_FGN_PORT_FLAG_CONDITIONAL) !=
+		    (progressive && root))
 			return false;
 	/* Optional ordinary inputs can change readiness independently. */
 	for (uint32_t i = 0; i < node->n_inputs; i++)
 		if ((node->inputs[i]->info->flags & SPA_FGN_PORT_FLAG_OPTIONAL) &&
 		    !(node->inputs[i]->info->flags & SPA_FGN_PORT_FLAG_PARAMETER))
 			return false;
+	return true;
+}
+
+/* There must be a single readiness decision for the whole suffix. A
+ * second external input or conditional boundary could skip a member after
+ * its state had already been committed by an earlier callback. */
+static bool progressive_group_eligible(const struct spa_fgn_graph *graph)
+{
+	if (graph->n_nodes < 2)
+		return false;
+	for (uint32_t i = 0; i < graph->n_nodes; i++) {
+		const struct fgn_node *node = graph->order[i];
+		bool connected = false;
+		if (!node->n_outputs || node->library != graph->order[0]->library ||
+		    !group_node_eligible(node, true, i == 0))
+			return false;
+		for (uint32_t j = 0; j < node->n_inputs; j++) {
+			const struct fgn_port *input = node->inputs[j];
+			if (input->info->flags & SPA_FGN_PORT_FLAG_PARAMETER)
+				continue;
+			if (input->feedback_source) {
+				if (!i || input->feedback_source->node == graph->order[0])
+					return false;
+				continue;
+			}
+			if (i && !input->source)
+				return false;
+			connected = true;
+		}
+		if (!connected)
+			return false;
+	}
 	return true;
 }
 
@@ -2886,7 +2929,7 @@ error:
 }
 
 static int prepare_execution_group(struct spa_fgn_graph *graph,
-		uint32_t first, uint32_t count)
+		uint32_t first, uint32_t count, bool progressive)
 {
 	struct spa_fgn_group_node *nodes = NULL;
 	spa_fgn_prepare_group_func prepare;
@@ -2906,7 +2949,7 @@ static int prepare_execution_group(struct spa_fgn_graph *graph,
 	 * candidate before any private or host feedback delay advances. */
 	if (can_reject && count != graph->n_nodes)
 		return 0;
-	if (feedback && !can_reject)
+	if (feedback && !can_reject && !progressive)
 		for (uint32_t i = 0; i < graph->n_nodes; i++) {
 			const struct fgn_node *node = graph->nodes[i];
 			if (node->process_flags || node->conditionally_scheduled || node->has_retained_input)
@@ -2915,7 +2958,8 @@ static int prepare_execution_group(struct spa_fgn_graph *graph,
 				if (node->outputs[j]->info->flags & SPA_FGN_PORT_FLAG_CONDITIONAL)
 					return 0;
 		}
-	symbol = dlsym(graph->order[first]->library, SPA_FGN_PREPARE_GROUP_NAME);
+	symbol = dlsym(graph->order[first]->library, progressive ?
+			SPA_FGN_PREPARE_PROGRESSIVE_GROUP_NAME : SPA_FGN_PREPARE_GROUP_NAME);
 	memcpy(&prepare, &symbol, sizeof(prepare));
 	if (!prepare)
 		return 0;
@@ -2957,9 +3001,11 @@ static int prepare_execution_group(struct spa_fgn_graph *graph,
 		}
 		for (uint32_t j = 0; j < node->n_outputs; j++) {
 			const struct fgn_port *port = node->outputs[j];
-			if (port->feedback_output)
+			if (port->feedback_output) {
 				outputs[j] |= SPA_FGN_GROUP_OUTPUT_FEEDBACK;
-			else if (port->external != SPA_ID_INVALID)
+				if (progressive && !port->private_feedback)
+					outputs[j] |= SPA_FGN_GROUP_OUTPUT_VISIBLE;
+			} else if (port->external != SPA_ID_INVALID)
 				outputs[j] |= SPA_FGN_GROUP_OUTPUT_VISIBLE;
 			for (uint32_t k = 0; k < graph->n_links; k++) {
 				const struct fgn_link *link = &graph->links[k];
@@ -2969,14 +3015,18 @@ static int prepare_execution_group(struct spa_fgn_graph *graph,
 			}
 		}
 	}
-	res = count == graph->n_nodes ?
+	res = !progressive && count == graph->n_nodes ?
 			prepare_publication(graph, nodes, can_reject, prepare) : -ENOTSUP;
 	if (res == -ENOTSUP)
 		res = prepare(nodes, count, NULL);
-	if (res == 0)
+	if (res == 0) {
+#ifdef PW_ENABLE_DIAGNOSTIC_TRACE
+		if (progressive && getenv("PW_FGN_GROUP_TRACE"))
+			fprintf(stderr, "FGN progressive group nodes=%u\n", count);
+#endif
 		for (uint32_t i = 0; i < count; i++)
 			graph->order[first + i]->grouped = true;
-	else if (res == -ENOTSUP)
+	} else if (res == -ENOTSUP)
 		res = 0;
 	else if (res > 0)
 		res = -EPROTO;
@@ -2994,16 +3044,20 @@ static int prepare_execution_groups(struct spa_fgn_graph *graph)
 	if (!graph->execution_groups || graph->groups_prepared)
 		return 0;
 	/* Independent arrivals permit per-cycle subsets of nodes. */
-	if (!graph->independent_inputs) {
+	if (!graph->independent_inputs && progressive_group_eligible(graph)) {
+		int res = prepare_execution_group(graph, 0, graph->n_nodes, true);
+		if (res < 0)
+			return res;
+	} else if (!graph->independent_inputs) {
 		for (uint32_t first = 0; first < graph->n_nodes;) {
 			uint32_t end = first + 1;
 			int res;
-			if (graph->order[first]->grouped || !group_node_eligible(graph->order[first])) {
+			if (graph->order[first]->grouped || !group_node_eligible(graph->order[first], false, true)) {
 				first++;
 				continue;
 			}
 			while (end < graph->n_nodes && !graph->order[end]->grouped &&
-			       group_node_eligible(graph->order[end]) &&
+			       group_node_eligible(graph->order[end], false, false) &&
 			       graph->order[end]->library == graph->order[first]->library) {
 				bool connected = false, extra_input = false;
 				for (uint32_t j = 0; j < graph->order[end]->n_inputs; j++) {
@@ -3021,7 +3075,7 @@ static int prepare_execution_groups(struct spa_fgn_graph *graph)
 				end++;
 			}
 			if (end - first > 1 &&
-			    (res = prepare_execution_group(graph, first, end - first)) < 0)
+			    (res = prepare_execution_group(graph, first, end - first, false)) < 0)
 				return res;
 			first = end;
 		}
@@ -3808,8 +3862,20 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 	}
 	/* Keep both controller state and the host delay at the previous
 	 * sample. All external outputs are unavailable at this point. */
-	if (reject_sample)
-		return SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED;
+	if (reject_sample) {
+		/* A later duplicate terminal packet must not complete a frame
+		 * whose original terminal packet was rejected by the transport.
+		 * Notify the conditional producer even without execution groups. */
+		for (i = 0; i < graph->n_nodes; i++) {
+			struct fgn_node *node = graph->order[i];
+			for (j = 0; j < node->n_outputs; j++)
+				if (node->outputs[j]->info->flags & SPA_FGN_PORT_FLAG_CONDITIONAL) {
+					status |= notify_sample_rejection(node);
+					break;
+				}
+		}
+		return status | SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED;
+	}
 	for (i = 0; i < n_inputs; i++)
 		if (inputs[i] != NULL && !spa_meta_records_validate(inputs[i]->metas, inputs[i]->n_metas,
 			graph->inputs[i]->info->metas, graph->inputs[i]->info->n_metas)) { res = -EINVAL; goto clear_outputs; }

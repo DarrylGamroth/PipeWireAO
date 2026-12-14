@@ -241,6 +241,14 @@ int spa_fgn_graph_set_parameters(struct spa_fgn_graph *graph,
 int spa_fgn_graph_bind_feedback(struct spa_fgn_graph *graph,
 		uint32_t input_port, uint32_t output_port);
 
+/** As for spa_fgn_graph_bind_feedback(), but permit a complete progressive
+ * group to maintain this delay itself. The host must still provide buffers
+ * and commit them normally for ungrouped operation. It must not observe
+ * these private payloads or change the delay independently of graph reset.
+ */
+int spa_fgn_graph_bind_private_feedback(struct spa_fgn_graph *graph,
+		uint32_t input_port, uint32_t output_port);
+
 /** With execution-groups=true, first activation adopts pending startup state
  * and prepares optional same-library execution groups before activating nodes.
  */

@@ -1142,6 +1142,7 @@ static const struct spa_fgn_descriptor dense_descriptor = {
 
 #ifdef SPA_FGN_TEST_GROUP
 static struct spa_fgn_descriptor rejecting_descriptor;
+static struct spa_fgn_descriptor aggregate_descriptor;
 #endif
 
 static const struct spa_fgn_descriptor *find_descriptor(const char *name)
@@ -1151,6 +1152,8 @@ static const struct spa_fgn_descriptor *find_descriptor(const char *name)
 	if (name == NULL)
 		return NULL;
 #ifdef SPA_FGN_TEST_GROUP
+	if (spa_streq(name, "aggregate-f32"))
+		return &aggregate_descriptor;
 	if (spa_streq(name, "reject-scale-f32"))
 		return &rejecting_descriptor;
 #endif
