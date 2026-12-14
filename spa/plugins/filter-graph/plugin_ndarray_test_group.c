@@ -6,6 +6,19 @@
 #define SPA_FGN_TEST_GROUP
 #include "plugin_ndarray_example.c"
 
+static uint32_t interruptions;
+
+static void interrupt_readout(void *instance SPA_UNUSED)
+{
+	interruptions++;
+}
+
+SPA_EXPORT
+uint32_t test_group_interruptions(void)
+{
+	return interruptions;
+}
+
 static int group_result;
 static uint32_t group_calls, group_count;
 static struct spa_fgn_group_node group_nodes[8];
@@ -15,6 +28,10 @@ static uint32_t group_outputs[8][8];
 SPA_EXPORT
 void test_group_reset(int result)
 {
+	interruptions = 0;
+	aggregate_descriptor = conditional_descriptors[1];
+	aggregate_descriptor.struct_size = sizeof(aggregate_descriptor);
+	aggregate_descriptor.sample_rejected = interrupt_readout;
 	rejecting_descriptor = descriptor;
 	rejecting_descriptor.name = "reject-scale-f32";
 	rejecting_descriptor.process_flags = SPA_FGN_PROCESS_FLAG_SAMPLE_REJECTION;
@@ -37,7 +54,8 @@ static int prepare_members(const struct spa_fgn_group_node *nodes, uint32_t n)
 		return -E2BIG;
 	for (uint32_t i = 0; i < n; i++) {
 		if (nodes[i].descriptor != &descriptor && nodes[i].descriptor != &gated_descriptor &&
-		    nodes[i].descriptor != &rejecting_descriptor)
+		    nodes[i].descriptor != &rejecting_descriptor &&
+		    nodes[i].descriptor != &aggregate_descriptor)
 			return -ENOTSUP;
 		if (nodes[i].n_inputs > 8 || nodes[i].n_outputs > 8)
 			return -E2BIG;
@@ -109,4 +127,13 @@ int spa_fgn_prepare_group(const struct spa_fgn_group_node *nodes, uint32_t count
 		.data = &published, .process = publish_pair, .destroy = destroy_pair,
 	};
 	return 0;
+}
+
+SPA_EXPORT
+int spa_fgn_prepare_progressive_group(const struct spa_fgn_group_node *nodes,
+		uint32_t count, struct spa_fgn_group_execution *execution)
+{
+	if (execution || !count || nodes[0].descriptor != &aggregate_descriptor)
+		return -EINVAL;
+	return prepare_members(nodes, count);
 }

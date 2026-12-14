@@ -771,7 +771,7 @@ static int configure_feedback_bridges(struct impl *impl,
 		    (res = init_feedback_buffer(&bridge->output, output_size,
 				output_stride, false, output_info)) < 0)
 			goto error;
-		if ((res = spa_fgn_graph_bind_feedback(impl->graph,
+		if ((res = spa_fgn_graph_bind_private_feedback(impl->graph,
 				bridge->input_port, bridge->output_port)) < 0)
 			goto error;
 		index++;

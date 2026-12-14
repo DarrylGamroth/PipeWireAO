@@ -37,6 +37,15 @@ extern "C" {
 
 /** Optional cold, synchronous execution-group extension; ABI 8 is unchanged. */
 #define SPA_FGN_PREPARE_GROUP_NAME "spa_fgn_prepare_group"
+/* Optional member-only entry point with the spa_fgn_prepare_group_func
+ * signature. The host offers a complete graph with one conditional root.
+ * Every suffix member depends on its terminal publication. The plugin must
+ * decline unless the root produces all linked outputs together. Member
+ * readiness, metadata, chunk sizes, rejection and reset remain mandatory.
+ * FEEDBACK without VISIBLE may keep the one-sample delay privately. In
+ * that case neither member may read host delay values, including on retry.
+ * Defer and rejection must leave that delay unchanged. */
+#define SPA_FGN_PREPARE_PROGRESSIVE_GROUP_NAME "spa_fgn_prepare_progressive_group"
 #define SPA_FGN_GROUP_ENABLE_ASYNC_NAME "spa_fgn_group_enable_async"
 #define SPA_FGN_GROUP_INPUT_FEEDBACK (1u << 0)
 #define SPA_FGN_GROUP_INPUT_PARAMETER (1u << 1)
@@ -540,7 +549,8 @@ struct spa_fgn_descriptor {
 	uint32_t process_flags;
 
 	/**
-	 * Notify a downstream consumer whose input was rejected before process().
+	 * Notify a consumer whose input was rejected before process(), including
+	 * a conditional source with an interrupted acquisition.
 	 *
 	 * Runs on the data loop under the process() restrictions. It may
 	 * invalidate sample-dependent observations without resetting the instance.
