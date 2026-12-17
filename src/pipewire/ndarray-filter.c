@@ -24,6 +24,7 @@
 #include <spa/utils/string.h>
 
 #include <pipewire/keys.h>
+#include <pipewire/ndarray-dmabuf.h>
 #include <pipewire/main-loop.h>
 #include <pipewire/ndarray-filter.h>
 #include <pipewire/pipewire.h>
@@ -115,6 +116,8 @@ struct pw_ndarray_filter {
 	struct pw_main_loop *main_loop;
 	bool main_loop_entered;
 	bool completion_enabled, publication_granted;
+	bool mapped_dmabuf;
+	int pending_sync_error;
 	struct pw_filter *filter;
 	struct spa_source *error_event;
 	struct spa_source *fifo_process_event;
@@ -576,7 +579,7 @@ static struct spa_pod *build_format(struct spa_pod_builder *builder,
 }
 
 static int build_port_params(struct spa_pod_builder *builder,
-		const struct ndarray_port *port, const struct spa_pod **params)
+		const struct ndarray_port *port, const struct spa_pod **params, bool mapped)
 {
 	uint32_t n_params = 3, i;
 	struct spa_pod_frame frame;
@@ -589,7 +592,7 @@ static int build_port_params(struct spa_pod_builder *builder,
 			SPA_PARAM_BUFFERS_size, SPA_POD_Int((int32_t)port->size),
 			SPA_PARAM_BUFFERS_stride, SPA_POD_Int(port->stride),
 			SPA_PARAM_BUFFERS_dataType,
-			SPA_POD_CHOICE_FLAGS_Int((1u << SPA_DATA_MemPtr) | (1u << SPA_DATA_MemFd)), 0);
+			SPA_POD_CHOICE_FLAGS_Int(ndarray_memory_types(mapped)), 0);
 	spa_pod_builder_add(builder, SPA_PARAM_BUFFERS_metaType,
 			SPA_POD_Int(1u << SPA_META_Header), 0);
 	params[1] = spa_pod_builder_pop(builder, &frame);
@@ -622,7 +625,8 @@ static int add_port(struct pw_ndarray_filter *filter,
 	struct port_data *data;
 	int n_params;
 
-	if ((n_params = build_port_params(&builder, port, params)) < 0)
+	if ((n_params = build_port_params(&builder, port, params,
+			filter->mapped_dmabuf && !(port->flags & PW_NDARRAY_FILTER_PORT_FLAG_PARAMETER))) < 0)
 		return n_params;
 	properties = pw_properties_new(PW_KEY_PORT_NAME, port->name,
 			PW_KEY_MEDIA_TYPE, "Application", NULL);
@@ -1218,6 +1222,15 @@ static void result_ready(void *data, bool current)
 		if (res < 0)
 			current = false;
 	}
+	struct ndarray_access access = { 0 };
+	if (filter->pending_sync_error < 0) {
+		res = filter->pending_sync_error;
+		filter->pending_sync_error = 0;
+		current = false;
+	}
+	if (current && filter->mapped_dmabuf && (res = ndarray_begin_access(&access,
+			NULL, 0, filter->output_buffers, filter->n_outputs)) < 0)
+		current = false;
 	filter->publication_granted = false;
 	filter->in_process = true;
 	int result = filter->events.process(filter->user_data, NULL, 0,
@@ -1225,6 +1238,9 @@ static void result_ready(void *data, bool current)
 	filter->in_process = false;
 	if (res == 0)
 		res = result;
+	int sync_res = ndarray_end_access(&access);
+	if (sync_res < 0)
+		res = sync_res;
 	if (res == 0 && current) {
 		/* A deferred callback must publish its entire set under one
 		 * grant, or mark every output unavailable. */
@@ -1283,7 +1299,8 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 	uint32_t i, region = 0;
 	int res;
 
-	if (!atomic_load_explicit(&filter->prepared, memory_order_acquire) ||
+	if ((filter->mapped_dmabuf && atomic_load_explicit(&filter->error, memory_order_acquire)) ||
+	    !atomic_load_explicit(&filter->prepared, memory_order_acquire) ||
 	    atomic_load_explicit(&filter->destroying, memory_order_acquire))
 		return;
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
@@ -1376,11 +1393,23 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 			if (filter->input_available[i])
 				ingress_trace_add(filter, 'G', filter->data_inputs[i],
 						filter->input_buffers[i], 0);
+	struct ndarray_access access = { 0 };
+	if (filter->mapped_dmabuf && (res = ndarray_begin_access(&access,
+			filter->input_buffers, filter->n_data_inputs,
+			filter->output_buffers, filter->n_outputs)) < 0)
+		goto error;
 	filter->in_process = true;
 	res = filter->events.process(filter->user_data,
 			filter->process_inputs, filter->n_data_inputs,
 			filter->process_outputs, filter->n_outputs);
 	filter->in_process = false;
+	int sync_res = ndarray_end_access(&access);
+	if (sync_res < 0) {
+		if (filter->completion_enabled && pw_filter_completion_pending(filter->filter))
+			filter->pending_sync_error = sync_res;
+		else
+			res = sync_res;
+	}
 	if (fifo_inputs)
 		for (i = 0; i < filter->n_data_inputs; i++)
 			if (filter->input_available[i])
@@ -2166,6 +2195,7 @@ int pw_ndarray_filter_new(const struct pw_ndarray_filter_config *config,
 		res = errno != 0 ? -errno : -ENOMEM;
 		goto error;
 	}
+	filter->mapped_dmabuf = ndarray_dmabuf_enabled(filter->filter);
 	for (i = 0; i < filter->n_ports; i++)
 		if ((res = add_port(filter, &filter->ports[i])) < 0)
 			goto error;

@@ -4,10 +4,35 @@
 
 /* Compile the helper into this test to control its RT-side queues without a
  * scheduler race or a production fault-injection interface. */
+#ifdef __linux__
+#include <spa/utils/defs.h>
+#include <stdint.h>
+#include <errno.h>
+#include <sys/ioctl.h>
+#include <linux/dma-buf.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+static unsigned sync_calls, fail_at;
+static uint64_t sync_flags[4];
+
+static int mock_sync(int fd, unsigned long request, struct dma_buf_sync *sync)
+{
+	spa_assert_se(fd >= 0 && request == DMA_BUF_IOCTL_SYNC && sync_calls < 4);
+	sync_flags[sync_calls++] = sync->flags;
+	if (sync_calls == fail_at) {
+		errno = EIO;
+		return -1;
+	}
+	return 0;
+}
+#define ioctl mock_sync
+#endif
 #define pw_filter_dequeue_buffer test_filter_dequeue_buffer
 #define pw_filter_queue_buffer test_filter_queue_buffer
 #define pw_filter_trigger_process test_filter_trigger_process
 #include "../pipewire/ndarray-filter.c"
+#undef ioctl
 #undef pw_filter_trigger_process
 #undef pw_filter_queue_buffer
 #undef pw_filter_dequeue_buffer
@@ -507,9 +532,67 @@ static void test_removed_prefetched_output_requires_stopped_unprepared(void)
 }
 
 
+#ifdef __linux__
+static void test_mapped_dmabuf(void)
+{
+	struct test_fixture fixture;
+	struct test_buffer input, output;
+	FILE *in = tmpfile(), *out = tmpfile();
+	spa_assert_se(in && out);
+	spa_assert_se(ftruncate(fileno(in), 4096) == 0 && ftruncate(fileno(out), 4096) == 0);
+	spa_assert_se(!(ndarray_memory_types(false) & (1u << SPA_DATA_DmaBuf)));
+	spa_assert_se(ndarray_memory_types(true) & (1u << SPA_DATA_DmaBuf));
+
+	for (fail_at = 0; fail_at <= 4; fail_at++) {
+		init_fixture(&fixture, 0);
+		fixture.filter.mapped_dmabuf = true;
+		init_buffer(&input, 3.0f);
+		init_buffer(&output, 0.0f);
+		input.data.type = output.data.type = SPA_DATA_DmaBuf;
+		input.data.fd = fileno(in);
+		output.data.fd = fileno(out);
+		input.data.flags = SPA_DATA_FLAG_MAPPABLE | SPA_DATA_FLAG_READABLE;
+		output.data.flags = SPA_DATA_FLAG_MAPPABLE | SPA_DATA_FLAG_READWRITE;
+		make_available(&fixture.input_queue, &input);
+		make_available(&fixture.output_queue, &output);
+		sync_calls = 0;
+		process(&fixture.filter, NULL);
+		spa_assert_se(fixture.callbacks == (fail_at != 1 && fail_at != 2));
+		spa_assert_se(fixture.output_queue.n_returned == (fail_at == 0));
+		spa_assert_se(atomic_load(&fixture.filter.error) == (fail_at ? -EIO : 0));
+		spa_assert_se(sync_calls == (fail_at == 1 ? 1 : fail_at == 2 ? 3 : 4));
+		spa_assert_se(sync_flags[0] == (DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ));
+		if (fail_at != 1) {
+			spa_assert_se(sync_flags[1] == (DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW));
+			spa_assert_se(sync_flags[sync_calls-1] == (DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ));
+		}
+		if (sync_calls == 4)
+			spa_assert_se(sync_flags[2] == (DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW));
+		clear_fixture(&fixture);
+	}
+	struct ndarray_access access = { 0 };
+	struct pw_buffer *inputs[] = { &input.pw }, *outputs[] = { &output.pw };
+	output.data.fd = dup(input.data.fd);
+	spa_assert_se(output.data.fd >= 0);
+	sync_calls = 0;
+	spa_assert_se(ndarray_begin_access(&access, inputs, 1, outputs, 1) == -EINVAL);
+	spa_assert_se(sync_calls == 2 && access.n_inputs == 0 && access.n_outputs == 0);
+	close(output.data.fd);
+	input.data.mapoffset = 4094;
+	spa_assert_se(ndarray_sync_plane(&input.pw, false, &access) == -ERANGE);
+	input.data.flags = SPA_DATA_FLAG_READABLE;
+	spa_assert_se(ndarray_sync_plane(&input.pw, false, &access) == -ENOTSUP);
+	fclose(in);
+	fclose(out);
+}
+#endif
+
 int main(int argc SPA_UNUSED, char *argv[] SPA_UNUSED)
 {
 	pw_init(NULL, NULL);
+#ifdef __linux__
+	test_mapped_dmabuf();
+#endif
 	test_default_admission_keeps_latest();
 	test_fifo_admission_preserves_order_and_progress();
 	test_fifo_retains_input_while_output_is_unavailable();

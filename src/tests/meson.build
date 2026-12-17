@@ -23,6 +23,10 @@ test_apps = [
   'test-security-context',
 ]
 
+if host_machine.system() == 'linux' and cc.has_header('linux/dma-heap.h')
+  test_apps += ['test-ndarray-dmabuf']
+endif
+
 foreach a : test_apps
   test('pw-' + a,
     executable('pw-' + a, a + '.c',

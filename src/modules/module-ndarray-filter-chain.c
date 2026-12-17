@@ -33,6 +33,7 @@
 #include <spa/utils/string.h>
 
 #include <pipewire/filter.h>
+#include <pipewire/ndarray-dmabuf.h>
 #include <pipewire/impl.h>
 #include <pipewire/run-control.h>
 
@@ -330,6 +331,8 @@ struct impl {
 
 	struct spa_fgn_graph *graph;
 	int completion_fd;
+	bool mapped_dmabuf;
+	int pending_sync_error;
 	int pending_status;
 	struct spa_fraction rate;
 	struct startup_parameter *startup_parameters;
@@ -1261,8 +1264,17 @@ static void result_ready(void *data, bool current)
 		if (impl->outputs[i] && (!impl->output_buffers[i] ||
 		    impl->output_buffers[i]->buffer != impl->process_outputs[i]))
 			current = false;
+	struct ndarray_access access = { 0 };
+	int err = impl->pending_sync_error;
+	impl->pending_sync_error = 0;
+	if (current && err == 0 && impl->mapped_dmabuf)
+		err = ndarray_begin_access(&access, NULL, 0, impl->output_buffers, impl->n_outputs);
 	res = spa_fgn_graph_complete(impl->graph,
-			current && pw_filter_can_publish(impl->filter));
+			current && err == 0 && pw_filter_can_publish(impl->filter));
+	if (err == 0)
+		err = ndarray_end_access(&access);
+	if (err < 0)
+		res = err;
 	finish_sample(impl, res < 0 ? res : res | impl->pending_status);
 }
 
@@ -1344,7 +1356,12 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 	}
 	/* Reserve the wakeup before submission. Every started worker needs
 	 * a completion callback even if publication is revoked. */
-	if (ready && impl->completion_fd >= 0 && (res = pw_filter_defer(impl->filter)) < 0) {
+	struct ndarray_access access = { 0 };
+	if (ready && impl->mapped_dmabuf && (res = ndarray_begin_access(&access,
+			impl->input_buffers, impl->n_inputs, impl->output_buffers, impl->n_outputs)) < 0) {
+		finish_sample(impl, res);
+	} else if (ready && impl->completion_fd >= 0 && (res = pw_filter_defer(impl->filter)) < 0) {
+		ndarray_end_access(&access);
 		finish_sample(impl, res);
 	} else if (ready) {
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
@@ -1358,12 +1375,14 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
 		fgn_process_trace_end(&impl->process_trace, record, res);
 #endif
+		int sync_res = ndarray_end_access(&access);
 		if (res >= 0 && (res & SPA_FGN_PROCESS_RESULT_PENDING)) {
+			impl->pending_sync_error = sync_res;
 			impl->pending_status = res & ~SPA_FGN_PROCESS_RESULT_PENDING;
 		} else {
 			if (impl->completion_fd >= 0)
 				pw_filter_cancel_defer(impl->filter);
-			finish_sample(impl, res);
+			finish_sample(impl, sync_res < 0 ? sync_res : res);
 		}
 	}
 	if (ready || !impl->fifo_inputs)
@@ -1741,8 +1760,8 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 			SPA_PARAM_BUFFERS_stride, SPA_POD_Int(stride),
 			SPA_PARAM_BUFFERS_metaType, SPA_POD_Int(1u << SPA_META_Header),
 			SPA_PARAM_BUFFERS_dataType,
-			SPA_POD_CHOICE_FLAGS_Int((1u << SPA_DATA_MemPtr) |
-				(1u << SPA_DATA_MemFd)));
+			SPA_POD_CHOICE_FLAGS_Int(ndarray_memory_types(impl->mapped_dmabuf &&
+				!(info->flags & SPA_FGN_PORT_FLAG_PARAMETER))));
 	params[n_params++] = spa_pod_builder_add_object(&builder,
 			SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
 			SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
@@ -2104,6 +2123,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 		res = -errno;
 		goto error;
 	}
+	impl->mapped_dmabuf = ndarray_dmabuf_enabled(impl->filter);
 	if (timeout_ns) {
 		res = pw_filter_enable_completion(impl->filter, timeout_ns,
 				margin_ns, result_ready, impl);
