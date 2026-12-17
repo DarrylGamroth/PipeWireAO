@@ -92,9 +92,19 @@ plugin with four elements, a single input and a single output.
 ## Direct device callbacks
 
 Select `pipewireao.ndarray.device-rdma = true` with the same scoped pool
-and synchronous restrictions as staged mode. Each stateless unary FGN
-node must export `spa_fgn_prepare_device_v1`. Preparation rejects unsupported
-nodes, groups and feedback. Internal edges use pool-owned device scratch.
+and synchronous restrictions as staged mode. Each FGN library must export
+`spa_fgn_prepare_device_v2`. Terminal preparation lends the quiescent instance
+after startup properties have been applied. Fixed parameter ports consume no
+stream loans. Active inputs retain declaration order. Missing independent
+camera inputs have empty spans. Progressive streams require FIFO ordering.
+Internal edges use pool device scratch. Unsupported nodes, external Bool8
+inputs, execution groups, feedback links and runtime updates fail closed.
+
+The callback inherits metadata by default. Conditional processors can defer
+publication or explicitly produce metadata. Rejection withdraws publication.
+On stop the abandon hook discards incomplete work. Reset restores initial state.
+The host supplies CPU metadata separately from device payloads.
+
 For native filters use `pw_ndarray_filter_new_device`. Only the device
 callback may interpret the loan addresses as device pointers. Submit all
 work on its borrowed stream and never retain addresses beyond completion.

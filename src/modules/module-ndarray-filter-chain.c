@@ -334,6 +334,9 @@ struct impl {
 	int completion_fd;
 	bool mapped_dmabuf;
 	struct pw_rdma_stage *stage;
+	struct pw_buffer **device_inputs;
+	uint32_t *device_index;
+	uint32_t n_device_inputs;
 	int pending_sync_error;
 	int pending_status;
 	struct spa_fraction rate;
@@ -1128,7 +1131,9 @@ static bool parameter_buffer_absent(const struct pw_buffer *buffer)
 	    (uintptr_t)spa_buffer->datas % _Alignof(struct spa_data) != 0)
 		return false;
 	data = &spa_buffer->datas[0];
-	return data->data != NULL && data->chunk != NULL &&
+	return (data->data != NULL || (data->type == SPA_DATA_DmaBuf &&
+			data->fd >= 0 && data->fd <= INT_MAX && (data->flags & SPA_DATA_FLAG_READABLE))) &&
+		data->chunk != NULL &&
 		(uintptr_t)data->chunk % _Alignof(struct spa_chunk) == 0 &&
 		data->chunk->offset <= data->maxsize && data->chunk->size == 0;
 }
@@ -1196,9 +1201,17 @@ static bool input_buffer_absent(const struct pw_buffer *buffer)
 	    (uintptr_t)spa_buffer->datas % _Alignof(struct spa_data) != 0)
 		return false;
 	data = &spa_buffer->datas[0];
-	return data->data != NULL && data->chunk != NULL &&
+	return (data->data != NULL || (data->type == SPA_DATA_DmaBuf &&
+			data->fd >= 0 && data->fd <= INT_MAX && (data->flags & SPA_DATA_FLAG_READABLE))) &&
+		data->chunk != NULL &&
 		(uintptr_t)data->chunk % _Alignof(struct spa_chunk) == 0 &&
 		data->chunk->offset <= data->maxsize && data->chunk->size == 0;
+}
+
+static bool can_publish(const struct impl *impl, int res)
+{
+	return res >= 0 && !(res & SPA_FGN_PROCESS_RESULT_PENDING) &&
+		(impl->independent_inputs || !(res & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED));
 }
 
 static void finish_sample(struct impl *impl, int res)
@@ -1206,8 +1219,7 @@ static void finish_sample(struct impl *impl, int res)
 	uint32_t i;
 	int feedback_res = 0;
 
-	if (res >= 0 && (impl->independent_inputs ||
-	    !(res & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED)))
+	if (can_publish(impl, res))
 		feedback_res = commit_feedback_bridges(impl);
 	if (feedback_res < 0) {
 		/* The graph succeeded and its outputs were complete before the
@@ -1248,8 +1260,7 @@ static void finish_sample(struct impl *impl, int res)
 	}
 	/* Queueing an output buffer publishes it. Keep the outputs for the next
 	 * sample after rejection, or until teardown after a fatal error. */
-	if (res >= 0 && (impl->independent_inputs ||
-	    !(res & SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED)))
+	if (can_publish(impl, res))
 		publish_completed_outputs(impl);
 }
 
@@ -1360,13 +1371,20 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 	 * a completion callback even if publication is revoked. */
 	struct ndarray_access access = { 0 };
 	if (ready && impl->stage) {
-		res = pw_rdma_stage_begin(impl->stage, impl->input_buffers, impl->output_buffers);
+		struct pw_buffer **inputs = impl->input_buffers;
+		if (impl->device_inputs) {
+			inputs = impl->device_inputs;
+			for (i = 0; i < impl->n_inputs; i++)
+				if (impl->device_index[i] != SPA_ID_INVALID)
+					inputs[impl->device_index[i]] = impl->input_buffers[i];
+		}
+		res = pw_rdma_stage_begin(impl->stage, inputs, impl->output_buffers);
 		if (res < 0) {
 			finish_sample(impl, res);
 			return;
 		}
 		for (i = 0; i < impl->n_inputs; i++)
-			impl->process_inputs[i] = impl->input_buffers[i]->buffer;
+			impl->process_inputs[i] = impl->input_buffers[i] ? impl->input_buffers[i]->buffer : NULL;
 		for (i = 0; i < impl->n_outputs; i++)
 			impl->process_outputs[i] = impl->output_buffers[i]->buffer;
 	}
@@ -1394,11 +1412,10 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 #endif
 		int sync_res = ndarray_end_access(&access);
 		if (impl->stage) {
-			bool publish = res >= 0 && !(res & (SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED |
-					SPA_FGN_PROCESS_RESULT_PENDING));
+			bool publish = can_publish(impl, res);
 			sync_res = pw_rdma_stage_end(impl->stage, publish);
 			for (i = 0; i < impl->n_inputs; i++)
-				impl->process_inputs[i] = impl->input_buffers[i]->buffer;
+				impl->process_inputs[i] = impl->input_buffers[i] ? impl->input_buffers[i]->buffer : NULL;
 			for (i = 0; i < impl->n_outputs; i++)
 				impl->process_outputs[i] = impl->output_buffers[i]->buffer;
 			if (sync_res < 0 || (res >= 0 && (res & SPA_FGN_PROCESS_RESULT_PENDING))) {
@@ -1761,6 +1778,26 @@ static const struct pw_filter_events filter_events = {
 	.process = process,
 };
 
+static int prepare_device_inputs(struct impl *impl)
+{
+	impl->device_inputs = calloc(impl->n_inputs, sizeof(*impl->device_inputs));
+	impl->device_index = calloc(impl->n_inputs, sizeof(*impl->device_index));
+	if (!impl->device_inputs || !impl->device_index)
+		return -ENOMEM;
+	impl->n_device_inputs = 0;
+	for (uint32_t i = 0; i < impl->n_inputs; i++) {
+		const struct spa_fgn_port_info *info;
+		const char *name;
+		int res = spa_fgn_graph_get_external_port_info(impl->graph, SPA_DIRECTION_INPUT,
+				i, &name, &info);
+		if (res < 0)
+			return res;
+		impl->device_index[i] = info->flags & SPA_FGN_PORT_FLAG_PARAMETER ?
+			SPA_ID_INVALID : impl->n_device_inputs++;
+	}
+	return 0;
+}
+
 static int add_graph_port(struct impl *impl, enum spa_direction direction,
 		uint32_t index)
 {
@@ -1786,10 +1823,15 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 	    (res = fgn_format_size(format, &size, &stride)) < 0)
 		return res;
 	if (impl->stage) {
-		if (info->flags & (SPA_FGN_PORT_FLAG_PARAMETER | SPA_FGN_PORT_FLAG_OPTIONAL))
+		if (impl->device_index && (info->flags & SPA_FGN_PORT_FLAG_PARAMETER))
+			return 0; /* fixed at admission, no runtime loan or parameter port */
+		if ((info->flags & SPA_FGN_PORT_FLAG_PARAMETER) ||
+		    ((info->flags & SPA_FGN_PORT_FLAG_OPTIONAL) && !impl->independent_inputs))
 			return -ENOTSUP;
 		if ((res = pw_rdma_stage_port(impl->stage,
-				direction == SPA_DIRECTION_INPUT ? index : impl->n_inputs + index, size)) < 0)
+				direction == SPA_DIRECTION_INPUT ?
+				(impl->device_index ? impl->device_index[index] : index) :
+				impl->n_device_inputs + index, size)) < 0)
 			return res;
 	}
 	properties = pw_properties_new(
@@ -2021,6 +2063,8 @@ static void impl_destroy(struct impl *impl)
 	if (impl->control_lock_initialized)
 		pthread_mutex_destroy(&impl->control_lock);
 	free(impl->output_buffers);
+	free(impl->device_inputs);
+	free(impl->device_index);
 	free(impl->input_buffers);
 	free(impl->process_outputs);
 	free(impl->process_inputs);
@@ -2191,13 +2235,16 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	if (device || staged) {
 		struct pw_rdma_pool *pool = pw_context_get_object(context, "PipeWireAO:RDMA:Pool");
 		res = -ENOTSUP;
-		if ((device && staged) || !pool || timeout_ns || impl->mapped_dmabuf || impl->fifo_inputs ||
-		    impl->independent_inputs || impl->n_feedback_bridges)
+		if ((device && staged) || !pool || timeout_ns || impl->mapped_dmabuf || (staged && impl->fifo_inputs) ||
+		    (staged && impl->independent_inputs) || impl->n_feedback_bridges)
 			goto error;
-		if ((res = pw_rdma_stage_new(pool, impl->n_inputs, impl->n_outputs, &impl->stage)) < 0)
+		impl->n_device_inputs = impl->n_inputs;
+		if (device && (res = prepare_device_inputs(impl)) < 0)
+			goto error;
+		if ((res = pw_rdma_stage_new(pool, impl->n_device_inputs, impl->n_outputs, &impl->stage)) < 0)
 			goto error;
 		if (device) {
-			pw_rdma_stage_device(impl->stage);
+			pw_rdma_stage_device(impl->stage, impl->independent_inputs);
 			res = spa_fgn_graph_prepare_device(impl->graph, impl->stage,
 					pw_rdma_stage_scratch, pw_rdma_device_copy);
 			if (res < 0)

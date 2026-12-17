@@ -99,6 +99,7 @@ struct fgn_port {
 
 struct fgn_node {
 	struct spa_fgn_device device;
+	struct spa_fgn_device_port *device_ports;
 	bool grouped;
 	bool conditionally_scheduled;
 	bool cycle_rejected;
@@ -821,6 +822,7 @@ static void node_free(struct fgn_node *node)
 
 	if (node == NULL)
 		return;
+	free(node->device_ports);
 	if (node->initial_prepared != NULL && node->instance != NULL &&
 	    node->descriptor != NULL && node->descriptor->discard_props != NULL)
 		node->descriptor->discard_props(node->instance,
@@ -2448,6 +2450,8 @@ static void reclaim_graph_property_transaction(struct spa_fgn_graph *graph)
 int spa_fgn_graph_set_props(struct spa_fgn_graph *graph,
 		const struct spa_pod *props)
 {
+	if (graph && graph->device_copy)
+		return -ENOTSUP;
 	const struct spa_pod_prop *params;
 	struct spa_pod_parser parser;
 	struct spa_pod_frame frame;
@@ -2607,6 +2611,8 @@ int spa_fgn_graph_set_parameters(struct spa_fgn_graph *graph,
 		const struct spa_fgn_parameter_update *updates,
 		uint32_t n_updates)
 {
+	if (graph && graph->device_copy)
+		return -ENOTSUP;
 	struct fgn_parameter_transaction *transactions = NULL;
 	uint32_t n_transactions = 0, i;
 	int res = 0;
@@ -2714,6 +2720,8 @@ done:
 int spa_fgn_graph_update_parameter(struct spa_fgn_graph *graph,
 		uint32_t input_port, struct spa_buffer *buffer)
 {
+	if (graph && graph->device_copy)
+		return -ENOTSUP;
 	struct spa_fgn_buffer update;
 	struct fgn_port *port;
 	void *prepared = NULL;
@@ -3174,6 +3182,8 @@ int spa_fgn_graph_deactivate(struct spa_fgn_graph *graph)
 		return 0;
 	for (i = graph->n_nodes; i > 0; i--) {
 		struct fgn_node *node = graph->order[i - 1];
+		if (node->device.abandon)
+			node->device.abandon(node->device.state);
 		if (node->descriptor->deactivate != NULL) {
 			int r = node->descriptor->deactivate(node->instance);
 			if (res == 0 && r < 0)
@@ -3236,6 +3246,8 @@ int spa_fgn_graph_reset(struct spa_fgn_graph *graph)
 	for (i = 0; i < graph->n_nodes; i++) {
 		struct fgn_node *node = graph->order[i];
 		int res;
+		if (node->device.reset && (res = node->device.reset(node->device.state)) < 0)
+			return res;
 		if (node->descriptor->reset != NULL &&
 		    (res = node->descriptor->reset(node->instance)) < 0)
 			return res;
@@ -3601,6 +3613,8 @@ static int notify_sample_rejection(struct fgn_node *node)
 	uint64_t before, after;
 
 	node->cycle_rejected = true;
+	if (node->device.abandon)
+		node->device.abandon(node->device.state);
 	if (!spa_fgn_descriptor_has_sample_rejected(node->descriptor) ||
 	    node->descriptor->sample_rejected == NULL)
 		return 0;
@@ -3814,26 +3828,66 @@ int spa_fgn_graph_prepare_device(struct spa_fgn_graph *graph, void *data,
 		int (*scratch)(void *, uint32_t, uint64_t *), spa_fgn_device_copy_t copy)
 {
 	if (!graph || !copy || !scratch || graph->active || graph->device_copy ||
-	    graph->independent_inputs || graph->has_feedback || graph->execution_groups)
+	    graph->has_feedback || graph->execution_groups)
 		return -ENOTSUP;
 	/* Preparation failure is terminal. Never run a host processor over
 	 * partially prepared device storage. */
+	if (spa_fgn_graph_apply_pending_properties(graph))
+		graph->startup_state_changed = true;
+	if (publish_graph_parameter_transaction(graph))
+		graph->startup_state_changed = true;
 	graph->device_copy = copy;
 	for (uint32_t i = 0; i < graph->n_nodes; i++) {
 		struct fgn_node *node = graph->nodes[i];
-		if (node->n_inputs != 1 || node->n_outputs != 1 ||
+		if (!node->n_inputs || !node->n_outputs ||
 		    node->reports_measurement || node->has_retained_input ||
-		    node->measurement_source || node->conditionally_scheduled)
+		    node->measurement_source)
 			return -ENOTSUP;
+		/* A plain DMA-BUF does not certify canonical Bool8 bytes. Only
+		 * accept a typed result from another device node in this bundle. */
+		for (uint32_t j = 0; j < node->n_inputs; j++) {
+			const struct fgn_port *port = node->inputs[j];
+			if (port->format->element_type == SPA_ELEMENT_TYPE_BOOL8 &&
+			    !(port->info->flags & SPA_FGN_PORT_FLAG_PARAMETER) &&
+			    (!port->source || port->source->node->library != node->library))
+				return -ENOTSUP;
+		}
 		spa_fgn_prepare_device_t prepare = (spa_fgn_prepare_device_t)
-			dlsym(node->library, "spa_fgn_prepare_device_v1");
-		if (!prepare || prepare(node->descriptor, &node->device) < 0 || !node->device.submit)
+			dlsym(node->library, "spa_fgn_prepare_device_v2");
+		if (!prepare)
 			return -ENOTSUP;
-		struct fgn_port *out = node->outputs[0];
-		if (out->external == SPA_ID_INVALID) {
+		struct spa_fgn_group_input *inputs = calloc(node->n_inputs, sizeof(*inputs));
+		uint32_t *outputs = calloc(node->n_outputs, sizeof(*outputs));
+		node->device_ports = calloc((size_t)node->n_inputs + node->n_outputs,
+				sizeof(*node->device_ports));
+		if (!inputs || !outputs || !node->device_ports) {
+			free(inputs);
+			free(outputs);
+			return -ENOMEM;
+		}
+		for (uint32_t j = 0; j < node->n_inputs; j++) {
+			inputs[j].node = inputs[j].port = UINT32_MAX;
+			if (node->inputs[j]->info->flags & SPA_FGN_PORT_FLAG_PARAMETER)
+				inputs[j].flags = SPA_FGN_GROUP_INPUT_PARAMETER;
+		}
+		for (uint32_t j = 0; j < node->n_outputs; j++)
+			outputs[j] = SPA_FGN_GROUP_OUTPUT_VISIBLE;
+		struct spa_fgn_group_node spec = {
+			.descriptor = node->descriptor, .instance = node->instance,
+			.inputs = inputs, .n_inputs = node->n_inputs,
+			.outputs = outputs, .n_outputs = node->n_outputs,
+		};
+		int res = prepare(&spec, &node->device);
+		free(inputs);
+		free(outputs);
+		if (res || !node->device.submit)
+			return res < 0 ? res : -ENOTSUP;
+		for (uint32_t j = 0; j < node->n_outputs; j++) {
+			struct fgn_port *out = node->outputs[j];
+			if (out->external != SPA_ID_INVALID)
+				continue;
 			uint64_t address;
-			int res = scratch(data, out->payload_size, &address);
-			if (res < 0)
+			if ((res = scratch(data, out->payload_size, &address)) < 0)
 				return res;
 			out->storage.data.data = (void *)(uintptr_t)address;
 			free(out->storage.memory);
@@ -3844,24 +3898,64 @@ int spa_fgn_graph_prepare_device(struct spa_fgn_graph *graph, void *data,
 	return 0;
 }
 
+static struct spa_fgn_device_port device_port(struct spa_buffer *buffer, uint32_t bytes)
+{
+	struct spa_data *data = buffer->datas;
+	return (struct spa_fgn_device_port) {
+		.address = (uintptr_t)data->data + data->chunk->offset, .bytes = bytes,
+	};
+}
+
 static int submit_device(struct fgn_node *node, uint64_t stream, spa_fgn_device_copy_t copy)
 {
-	struct spa_buffer *in = node->process_inputs[0].buffer;
-	struct spa_buffer *out = node->process_outputs[0].buffer;
-	if (!in || !out || !spa_meta_records_copy(out->metas, out->n_metas, in->metas, in->n_metas))
+	struct spa_buffer *source = NULL;
+	struct spa_fgn_device_port *inputs = node->device_ports, *outputs = inputs + node->n_inputs;
+	uint32_t count = 0;
+	for (uint32_t i = 0; i < node->n_inputs; i++) {
+		if (node->inputs[i]->info->flags & SPA_FGN_PORT_FLAG_PARAMETER)
+			continue;
+		struct spa_buffer *in = node->process_inputs[i].buffer;
+		if (!in) {
+			if (!(node->inputs[i]->info->flags & SPA_FGN_PORT_FLAG_OPTIONAL))
+				return -EINVAL;
+			inputs[count++] = (struct spa_fgn_device_port){ 0 };
+			continue;
+		}
+		if (!source)
+			source = in;
+		inputs[count++] = device_port(in, node->inputs[i]->payload_size);
+	}
+	if (!source)
 		return -EINVAL;
-	int res = node->device.submit(node->device.state, stream,
-			(uintptr_t)in->datas->data + in->datas->chunk->offset,
-			(uintptr_t)out->datas->data + out->datas->chunk->offset,
-			node->inputs[0]->payload_size, node->outputs[0]->payload_size, copy);
-	if (res == 0) {
-		const struct fgn_port *port = node->outputs[0];
+	for (uint32_t i = 0; i < node->n_outputs; i++) {
+		struct spa_buffer *out = node->process_outputs[i].buffer;
+		if (!out)
+			return -EINVAL;
+		outputs[i] = device_port(out, node->outputs[i]->payload_size);
+	}
+	struct spa_fgn_device_metadata metadata = {
+		node->process_inputs, node->process_outputs, node->n_inputs, node->n_outputs,
+	};
+	int res = node->device.submit(node->device.state, stream, inputs, count,
+			outputs, node->n_outputs, &metadata, copy);
+	if (res < 0)
+		return res;
+	if (res > SPA_FGN_DEVICE_PRODUCED)
+		return -EPROTO;
+	if (res == SPA_FGN_DEVICE_DEFERRED)
+		return 0; /* normal conditional-output validation follows */
+	for (uint32_t i = 0; i < node->n_outputs; i++) {
+		struct spa_buffer *out = node->process_outputs[i].buffer;
+		const struct fgn_port *port = node->outputs[i];
 		const struct spa_fgn_format *format = port->format;
 		uint32_t axis = format->layout == SPA_NDARRAY_LAYOUT_ROW_MAJOR ? format->n_dimensions - 1 : 0;
+		if (res != SPA_FGN_DEVICE_PRODUCED &&
+		    !spa_meta_records_copy(out->metas, out->n_metas, source->metas, source->n_metas))
+			return -EINVAL;
 		out->datas->chunk->stride = format->shape[axis] * port->element_size;
-		out->datas->chunk->size = node->outputs[0]->payload_size;
+		out->datas->chunk->size = port->payload_size;
 	}
-	return res;
+	return 0;
 }
 
 static int process_cycle(struct spa_fgn_graph *graph,

@@ -43,7 +43,7 @@ int pw_rdma_stage_add(struct pw_rdma_stage *stage, uint32_t output, struct pw_bu
 SPA_EXPORT
 void pw_rdma_stage_remove(struct pw_rdma_stage *stage, struct pw_buffer *loan) {}
 SPA_EXPORT
-void pw_rdma_stage_device(struct pw_rdma_stage *stage) {}
+void pw_rdma_stage_device(struct pw_rdma_stage *stage, bool sparse) {}
 SPA_EXPORT
 uint64_t pw_rdma_stage_stream(struct pw_rdma_stage *stage) { return 0; }
 SPA_EXPORT
@@ -273,7 +273,7 @@ static int resolve(struct pw_rdma_pool *pool, struct pw_rdma_port *port, bool wr
 }
 
 static int begin_stream(struct pw_rdma_pool *pool, struct pw_rdma_port *ports,
-		uint32_t inputs, uint32_t outputs, bool complete)
+		uint32_t inputs, uint32_t outputs, bool complete, bool sparse)
 {
 	int res;
 	if (!pool || !ports || !inputs || !outputs || inputs > pool->count ||
@@ -291,10 +291,12 @@ static int begin_stream(struct pw_rdma_pool *pool, struct pw_rdma_port *ports,
 	for (uint32_t i = 0; i < pool->count; i++)
 		pool->slots[i].chunk = NULL;
 	for (uint32_t i = 0; i < count; i++) {
+		if (sparse && i < inputs && !ports[i].buffer)
+			continue;
 		if ((res = resolve(pool, &ports[i], i >= inputs, i)) < 0)
 			goto fail;
 		for (uint32_t j = 0; j < i; j++)
-			if (ports[i].buffer->datas->chunk == ports[j].buffer->datas->chunk) {
+			if (ports[j].buffer && ports[i].buffer->datas->chunk == ports[j].buffer->datas->chunk) {
 				res = -EINVAL;
 				goto fail;
 			}
@@ -321,7 +323,7 @@ int pw_rdma_begin_stream(struct pw_rdma_pool *pool, struct pw_rdma_port *ports,
 {
 	if (pool && pool->attached)
 		return -EBUSY;
-	return begin_stream(pool, ports, inputs, outputs, complete);
+	return begin_stream(pool, ports, inputs, outputs, complete, false);
 }
 
 static int finish_stream(struct pw_rdma_pool *pool, bool publish)
@@ -381,7 +383,7 @@ struct staged_buffer {
 };
 
 struct pw_rdma_stage {
-	bool device;
+	bool device, sparse;
 	struct pw_rdma_pool *pool;
 	uint32_t inputs, count;
 	struct pw_rdma_port *ports;
@@ -500,9 +502,10 @@ void pw_rdma_stage_remove(struct pw_rdma_stage *stage, struct pw_buffer *loan)
 }
 
 SPA_EXPORT
-void pw_rdma_stage_device(struct pw_rdma_stage *stage)
+void pw_rdma_stage_device(struct pw_rdma_stage *stage, bool sparse)
 {
 	stage->device = true;
+	stage->sparse = sparse;
 }
 
 SPA_EXPORT
@@ -558,6 +561,11 @@ int pw_rdma_stage_begin(struct pw_rdma_stage *stage, struct pw_buffer **inputs,
 		return -EBUSY;
 	for (uint32_t i = 0; i < stage->count; i++) {
 		struct pw_buffer *loan = i < stage->inputs ? inputs[i] : outputs[i - stage->inputs];
+		if (stage->sparse && i < stage->inputs && !loan) {
+			stage->ports[i].buffer = NULL;
+			stage->buffers[i].loan = NULL;
+			continue;
+		}
 		if (!loan || !loan->buffer || !stage->ports[i].bytes)
 			return -EINVAL;
 		stage->buffers[i].loan = loan;
@@ -566,12 +574,14 @@ int pw_rdma_stage_begin(struct pw_rdma_stage *stage, struct pw_buffer **inputs,
 	if (cuCtxPushCurrent(pool->context) != CUDA_SUCCESS)
 		return -EXDEV;
 	/* The opt-in peer queues only after CQ completion, including reuse. */
-	int res = begin_stream(pool, stage->ports, stage->inputs, stage->count - stage->inputs, true);
+	int res = begin_stream(pool, stage->ports, stage->inputs, stage->count - stage->inputs, true, stage->sparse);
 	if (res < 0)
 		return leave_stage(stage, res);
 	for (uint32_t i = 0; i < stage->count; i++) {
 		struct pw_rdma_port *port = &stage->ports[i];
 		struct staged_buffer *b = &stage->buffers[i];
+		if (!b->loan)
+			continue;
 		b->buffer = *port->buffer;
 		b->chunk = *b->buffer.datas->chunk;
 		b->chunk.offset = 0;
@@ -604,7 +614,8 @@ int pw_rdma_stage_begin(struct pw_rdma_stage *stage, struct pw_buffer **inputs,
 		return leave_stage(stage, -EIO);
 	}
 	for (uint32_t i = 0; i < stage->count; i++)
-		stage->buffers[i].loan->buffer = &stage->buffers[i].buffer;
+		if (stage->buffers[i].loan)
+			stage->buffers[i].loan->buffer = &stage->buffers[i].buffer;
 	return 0;
 }
 
@@ -630,7 +641,8 @@ int pw_rdma_stage_end(struct pw_rdma_stage *stage, bool publish)
 		return -EINVAL;
 	for (uint32_t i = 0; i < stage->count; i++) {
 		struct staged_buffer *b = &stage->buffers[i];
-		b->loan->buffer = stage->ports[i].buffer;
+		if (b->loan)
+			b->loan->buffer = stage->ports[i].buffer;
 		if (publish && i >= stage->inputs && b->chunk.size && b->chunk.size != stage->ports[i].bytes)
 			res = -EMSGSIZE;
 	}

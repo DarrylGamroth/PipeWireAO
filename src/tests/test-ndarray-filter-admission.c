@@ -627,7 +627,7 @@ static void test_rdma(bool device)
 	extern int test_pinned, test_host_copies, test_device_copies;
 	test_pinned = test_host_copies = test_device_copies = 0;
 	if (device) {
-		pw_rdma_stage_device(fixture.filter.stage);
+		pw_rdma_stage_device(fixture.filter.stage, false);
 		fixture.filter.device_process = device_copy;
 	}
 	spa_assert_se(pw_rdma_stage_port(fixture.filter.stage, 0, 4) == 0);

@@ -18,17 +18,35 @@ extern "C" {
 /** Opaque synchronous ndarray filter graph. */
 struct spa_fgn_graph;
 
-/** Device extension for stateless unary nodes preserving sample metadata.
+/** Device extension for fixed complete frames inheriting the first data input metadata.
  * No host callback or fallback is permitted after device preparation.
  * Callback addresses and stream are borrowed until the host waits. */
 typedef int (*spa_fgn_device_copy_t)(uint64_t, uint64_t, uint64_t, uint32_t);
+struct spa_fgn_device_port {
+	uint64_t address, bytes;
+};
+/* Device payloads are opaque. The original port descriptors are lent for
+ * metadata only. Optional absent inputs have a zero address and size. */
+struct spa_fgn_device_metadata {
+	const struct spa_fgn_buffer *inputs;
+	struct spa_fgn_buffer *outputs;
+	uint32_t n_inputs, n_outputs;
+};
+#define SPA_FGN_DEVICE_DEFERRED 1
+#define SPA_FGN_DEVICE_PRODUCED 2
 struct spa_fgn_device {
 	void *state;
-	int (*submit)(void *state, uint64_t stream, uint64_t src, uint64_t dst,
-			uint32_t input_bytes, uint32_t output_bytes, spa_fgn_device_copy_t copy);
+	int (*submit)(void *state, uint64_t stream,
+			const struct spa_fgn_device_port *inputs, uint32_t n_inputs,
+			const struct spa_fgn_device_port *outputs, uint32_t n_outputs,
+			struct spa_fgn_device_metadata *metadata, spa_fgn_device_copy_t copy);
 	void (*destroy)(void *state);
+	int (*reset)(void *state);
+	void (*abandon)(void *state);
 };
-typedef int (*spa_fgn_prepare_device_t)(const struct spa_fgn_descriptor *,
+/* Preparation receives every declared port. Submission omits fixed parameters.
+ * A rejection must leave all output spans and the previous state unchanged. */
+typedef int (*spa_fgn_prepare_device_t)(const struct spa_fgn_group_node *,
 		struct spa_fgn_device *);
 int spa_fgn_graph_prepare_device(struct spa_fgn_graph *graph, void *data,
 		int (*scratch)(void *, uint32_t, uint64_t *), spa_fgn_device_copy_t copy);

@@ -2285,7 +2285,7 @@ int pw_ndarray_filter_new_device(const struct pw_ndarray_filter_config *config,
 			goto error;
 		if (device_process) {
 			filter->device_process = device_process;
-			pw_rdma_stage_device(filter->stage);
+			pw_rdma_stage_device(filter->stage, false);
 		}
 		for (i = 0; i < filter->n_ports; i++) {
 			struct ndarray_port *port = i < filter->n_data_inputs ?
