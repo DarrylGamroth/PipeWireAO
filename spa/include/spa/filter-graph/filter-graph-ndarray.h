@@ -304,6 +304,12 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 		struct spa_buffer *const inputs[], uint32_t n_inputs,
 		struct spa_buffer *const outputs[], uint32_t n_outputs);
 
+/** Also reject gaps and corrupted transport samples on synchronized graphs
+ * without feedback. The host may omit loading these payloads. */
+int spa_fgn_graph_process_checked(struct spa_fgn_graph *graph,
+		struct spa_buffer *const inputs[], uint32_t n_inputs,
+		struct spa_buffer *const outputs[], uint32_t n_outputs);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

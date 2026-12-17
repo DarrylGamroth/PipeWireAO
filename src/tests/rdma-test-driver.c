@@ -60,7 +60,7 @@ CUresult cuPointerSetAttribute(const void *value, CUpointer_attribute a, CUdevic
 	return a == CU_POINTER_ATTRIBUTE_SYNC_MEMOPS && *(const unsigned *)value == 1
 		? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 }
-CUresult cuMemsetD8(CUdeviceptr p, unsigned char value, size_t bytes)
+CUresult cuMemsetD8Async(CUdeviceptr p, unsigned char value, size_t bytes, CUstream stream)
 {
 	memset((void *)(uintptr_t)p, value, bytes);
 	return CUDA_SUCCESS;
@@ -91,8 +91,65 @@ CUresult cuFlushGPUDirectRDMAWrites(CUflushGPUDirectRDMAWritesTarget target,
 	return test_failure == 7 || target != CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX ||
 		scope != CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
 }
-CUresult cuCtxSynchronize(void)
+/* Complete queued transfers only when their own stream is synchronized. */
+struct CUstream_st {
+	struct transfer {
+		void *dst;
+		const void *src;
+		size_t bytes;
+	} pending[16];
+	unsigned count;
+};
+
+static CUresult enqueue(CUstream stream, void *dst, const void *src, size_t bytes)
 {
+	if (!stream || stream->count >= 16)
+		return CUDA_ERROR_INVALID_VALUE;
+	stream->pending[stream->count++] = (struct transfer){ dst, src, bytes };
+	return CUDA_SUCCESS;
+}
+
+CUstream test_last_stream;
+CUresult cuStreamCreate(CUstream *stream, unsigned flags)
+{
+	if (flags != CU_STREAM_NON_BLOCKING || test_failure == 9)
+		return CUDA_ERROR_INVALID_VALUE;
+	*stream = calloc(1, sizeof(**stream));
+	return *stream ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
+}
+CUresult cuStreamDestroy(CUstream stream)
+{
+	free(stream);
+	return CUDA_SUCCESS;
+}
+CUresult cuStreamSynchronize(CUstream stream)
+{
+	if (!stream) return CUDA_ERROR_INVALID_VALUE;
+	test_last_stream = stream;
 	test_syncs++;
-	return test_failure == 8 ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
+	if (test_failure == 8)
+		return CUDA_ERROR_UNKNOWN;
+	for (unsigned i = 0; i < stream->count; i++) {
+		struct transfer *t = &stream->pending[i];
+		memcpy(t->dst, t->src, t->bytes);
+	}
+	stream->count = 0;
+	return CUDA_SUCCESS;
+}
+CUresult cuMemAllocHost(void **p, size_t bytes)
+{
+	*p = malloc(bytes);
+	return *p ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
+}
+CUresult cuMemFreeHost(void *p) { free(p); return CUDA_SUCCESS; }
+CUresult cuCtxPushCurrent(CUcontext ctx) { return CUDA_SUCCESS; }
+CUresult cuCtxPopCurrent(CUcontext *ctx) { return cuCtxGetCurrent(ctx); }
+CUresult cuMemcpyDtoHAsync(void *dst, CUdeviceptr src, size_t bytes, CUstream stream)
+{
+	return enqueue(stream, dst, (void *)(uintptr_t)src, bytes);
+}
+CUresult cuMemcpyHtoDAsync(CUdeviceptr dst, const void *src, size_t bytes, CUstream stream)
+{
+	if (test_failure == 10) return CUDA_ERROR_UNKNOWN;
+	return enqueue(stream, (void *)(uintptr_t)dst, src, bytes);
 }

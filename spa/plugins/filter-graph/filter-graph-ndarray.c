@@ -3803,9 +3803,9 @@ int spa_fgn_graph_complete(struct spa_fgn_graph *graph, bool accept)
 	return 0;
 }
 
-int spa_fgn_graph_process(struct spa_fgn_graph *graph,
+static int process_cycle(struct spa_fgn_graph *graph,
 		struct spa_buffer *const inputs[], uint32_t n_inputs,
-		struct spa_buffer *const outputs[], uint32_t n_outputs)
+		struct spa_buffer *const outputs[], uint32_t n_outputs, bool checked)
 {
 	uint32_t i, j;
 	int res, status = SPA_FGN_PROCESS_RESULT_NONE;
@@ -3833,7 +3833,7 @@ int spa_fgn_graph_process(struct spa_fgn_graph *graph,
 		    ((port->info->flags & SPA_FGN_PORT_FLAG_OPTIONAL) || graph->independent_inputs))
 			continue;
 		if ((res = validate_cycle_buffer(inputs[i], port, false,
-				graph->has_feedback && !graph->independent_inputs &&
+				(checked || graph->has_feedback) && !graph->independent_inputs &&
 				port->feedback_source == NULL ? &reject_sample : NULL)) < 0)
 			return res;
 		if ((res = validate_buffer_nonalias(inputs[i],
@@ -4059,4 +4059,18 @@ clear_outputs:
 	for (i = 0; i < n_outputs; i++)
 		graph->outputs[i]->cycle_chunk->size = 0;
 	return res;
+}
+
+int spa_fgn_graph_process(struct spa_fgn_graph *graph,
+		struct spa_buffer *const inputs[], uint32_t n_inputs,
+		struct spa_buffer *const outputs[], uint32_t n_outputs)
+{
+	return process_cycle(graph, inputs, n_inputs, outputs, n_outputs, false);
+}
+
+int spa_fgn_graph_process_checked(struct spa_fgn_graph *graph,
+		struct spa_buffer *const inputs[], uint32_t n_inputs,
+		struct spa_buffer *const outputs[], uint32_t n_outputs)
+{
+	return process_cycle(graph, inputs, n_inputs, outputs, n_outputs, true);
 }

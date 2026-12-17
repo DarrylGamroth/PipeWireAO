@@ -264,6 +264,12 @@ struct pw_ndarray_filter_config {
 
 /** Opaque owner of one main loop, PipeWire filter, and copied declaration. */
 struct pw_ndarray_filter;
+struct pw_rdma_pool;
+
+/** Synchronous FD-only endpoint with pinned host staging. The peer must
+ * complete DMA before queueing. Keep pool alive until filter destruction. */
+int pw_ndarray_filter_new_staged(const struct pw_ndarray_filter_config *config,
+		struct pw_rdma_pool *pool, struct pw_ndarray_filter **filter);
 
 /** Construct an unconnected filter. Calls pw_init() once on success. */
 int pw_ndarray_filter_new(const struct pw_ndarray_filter_config *config,

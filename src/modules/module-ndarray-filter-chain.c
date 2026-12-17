@@ -34,6 +34,7 @@
 
 #include <pipewire/filter.h>
 #include <pipewire/ndarray-dmabuf.h>
+#include <pipewire/ndarray-rdma.h>
 #include <pipewire/impl.h>
 #include <pipewire/run-control.h>
 
@@ -332,6 +333,7 @@ struct impl {
 	struct spa_fgn_graph *graph;
 	int completion_fd;
 	bool mapped_dmabuf;
+	struct pw_rdma_stage *stage;
 	int pending_sync_error;
 	int pending_status;
 	struct spa_fraction rate;
@@ -1357,6 +1359,17 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 	/* Reserve the wakeup before submission. Every started worker needs
 	 * a completion callback even if publication is revoked. */
 	struct ndarray_access access = { 0 };
+	if (ready && impl->stage) {
+		res = pw_rdma_stage_begin(impl->stage, impl->input_buffers, impl->output_buffers);
+		if (res < 0) {
+			finish_sample(impl, res);
+			return;
+		}
+		for (i = 0; i < impl->n_inputs; i++)
+			impl->process_inputs[i] = impl->input_buffers[i]->buffer;
+		for (i = 0; i < impl->n_outputs; i++)
+			impl->process_outputs[i] = impl->output_buffers[i]->buffer;
+	}
 	if (ready && impl->mapped_dmabuf && (res = ndarray_begin_access(&access,
 			impl->input_buffers, impl->n_inputs, impl->output_buffers, impl->n_outputs)) < 0) {
 		finish_sample(impl, res);
@@ -1369,13 +1382,26 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 				&impl->process_trace,
 				impl->n_inputs > 0 ? impl->process_inputs[0] : NULL);
 #endif
-		res = spa_fgn_graph_process(impl->graph,
+		res = (impl->stage ? spa_fgn_graph_process_checked : spa_fgn_graph_process)(impl->graph,
 				impl->process_inputs, impl->n_inputs,
 				impl->process_outputs, impl->n_outputs);
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
 		fgn_process_trace_end(&impl->process_trace, record, res);
 #endif
 		int sync_res = ndarray_end_access(&access);
+		if (impl->stage) {
+			bool publish = res >= 0 && !(res & (SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED |
+					SPA_FGN_PROCESS_RESULT_PENDING));
+			sync_res = pw_rdma_stage_end(impl->stage, publish);
+			for (i = 0; i < impl->n_inputs; i++)
+				impl->process_inputs[i] = impl->input_buffers[i]->buffer;
+			for (i = 0; i < impl->n_outputs; i++)
+				impl->process_outputs[i] = impl->output_buffers[i]->buffer;
+			if (sync_res < 0 || (res >= 0 && (res & SPA_FGN_PROCESS_RESULT_PENDING))) {
+				finish_sample(impl, sync_res < 0 ? sync_res : -EPROTO);
+				return;
+			}
+		}
 		if (res >= 0 && (res & SPA_FGN_PROCESS_RESULT_PENDING)) {
 			impl->pending_sync_error = sync_res;
 			impl->pending_status = res & ~SPA_FGN_PROCESS_RESULT_PENDING;
@@ -1675,6 +1701,19 @@ static int invalidate_retained_buffer_on_data_loop(
 	return 0;
 }
 
+static void filter_add_buffer(void *data, void *port_data, struct pw_buffer *buffer)
+{
+	struct impl *impl = data;
+	if (!impl->stage || !port_data)
+		return;
+	struct port *port = port_data;
+	if (port && port->direction == SPA_DIRECTION_OUTPUT) {
+		int res = pw_rdma_stage_add(impl->stage, port->index, buffer);
+		if (res < 0)
+			pw_filter_set_error(impl->filter, res, "can't allocate RDMA output");
+	}
+}
+
 static void filter_remove_buffer(void *data, void *port_data,
 		struct pw_buffer *buffer)
 {
@@ -1684,6 +1723,8 @@ static void filter_remove_buffer(void *data, void *port_data,
 	struct pw_loop *data_loop;
 	int res;
 
+	if (impl->stage && buffer)
+		pw_rdma_stage_remove(impl->stage, buffer);
 	if (port == NULL || buffer == NULL ||
 	    atomic_load_explicit(&impl->destroying, memory_order_acquire))
 		return;
@@ -1711,6 +1752,7 @@ static const struct pw_filter_events filter_events = {
 	.destroy = filter_destroyed,
 	.state_changed = filter_state_changed,
 	.param_changed = filter_param_changed,
+	.add_buffer = filter_add_buffer,
 	.remove_buffer = filter_remove_buffer,
 	.process = process,
 };
@@ -1730,6 +1772,7 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 	size_t size;
 	int32_t stride;
 	uint32_t n_params = 0;
+	int32_t depth = impl->stage ? pw_rdma_stage_depth(impl->stage) : 64;
 	int res;
 
 	if ((res = spa_fgn_graph_get_external_port_info(impl->graph, direction, index,
@@ -1738,6 +1781,13 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 			&format)) < 0 ||
 	    (res = fgn_format_size(format, &size, &stride)) < 0)
 		return res;
+	if (impl->stage) {
+		if (info->flags & (SPA_FGN_PORT_FLAG_PARAMETER | SPA_FGN_PORT_FLAG_OPTIONAL))
+			return -ENOTSUP;
+		if ((res = pw_rdma_stage_port(impl->stage,
+				direction == SPA_DIRECTION_INPUT ? index : impl->n_inputs + index, size)) < 0)
+			return res;
+	}
 	properties = pw_properties_new(
 			PW_KEY_PORT_NAME, name,
 			PW_KEY_MEDIA_TYPE, "Application",
@@ -1754,13 +1804,13 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 	params[n_params++] = build_format(&builder, SPA_PARAM_EnumFormat, &wire_format);
 	params[n_params++] = spa_pod_builder_add_object(&builder,
 			SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 64),
+			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(SPA_MIN(4, depth), 2, depth),
 			SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
 			SPA_PARAM_BUFFERS_size, SPA_POD_Int((int32_t)size),
 			SPA_PARAM_BUFFERS_stride, SPA_POD_Int(stride),
 			SPA_PARAM_BUFFERS_metaType, SPA_POD_Int(1u << SPA_META_Header),
 			SPA_PARAM_BUFFERS_dataType,
-			SPA_POD_CHOICE_FLAGS_Int(ndarray_memory_types(impl->mapped_dmabuf &&
+			SPA_POD_CHOICE_FLAGS_Int(impl->stage ? 1u << SPA_DATA_DmaBuf : ndarray_memory_types(impl->mapped_dmabuf &&
 				!(info->flags & SPA_FGN_PORT_FLAG_PARAMETER))));
 	params[n_params++] = spa_pod_builder_add_object(&builder,
 			SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
@@ -1793,7 +1843,9 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 	port = pw_filter_add_port(impl->filter,
 			direction == SPA_DIRECTION_INPUT
 				? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT,
-			PW_FILTER_PORT_FLAG_MAP_BUFFERS, sizeof(*port), properties,
+			impl->stage ? (direction == SPA_DIRECTION_OUTPUT ?
+				PW_FILTER_PORT_FLAG_ALLOC_BUFFERS : PW_FILTER_PORT_FLAG_NONE) :
+				PW_FILTER_PORT_FLAG_MAP_BUFFERS, sizeof(*port), properties,
 			params, n_params);
 	if (port == NULL)
 		return -errno;
@@ -1966,6 +2018,7 @@ static void impl_destroy(struct impl *impl)
 	free(impl->process_inputs);
 	free(impl->outputs);
 	free(impl->inputs);
+	pw_rdma_stage_destroy(impl->stage);
 	free(impl);
 }
 
@@ -2124,6 +2177,16 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 		goto error;
 	}
 	impl->mapped_dmabuf = ndarray_dmabuf_enabled(impl->filter);
+	if (pw_properties_get_bool(pw_filter_get_properties(impl->filter, NULL),
+			"pipewireao.ndarray.staged-rdma", false)) {
+		struct pw_rdma_pool *pool = pw_context_get_object(context, "PipeWireAO:RDMA:Pool");
+		res = -ENOTSUP;
+		if (!pool || timeout_ns || impl->mapped_dmabuf || impl->fifo_inputs ||
+		    impl->independent_inputs || impl->n_feedback_bridges)
+			goto error;
+		if ((res = pw_rdma_stage_new(pool, impl->n_inputs, impl->n_outputs, &impl->stage)) < 0)
+			goto error;
+	}
 	if (timeout_ns) {
 		res = pw_filter_enable_completion(impl->filter, timeout_ns,
 				margin_ns, result_ready, impl);

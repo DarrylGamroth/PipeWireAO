@@ -3,6 +3,8 @@
 #include <pipewire/rdma.h>
 #undef NDEBUG
 #include <assert.h>
+#include <cuda.h>
+extern CUstream test_last_stream;
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -18,6 +20,8 @@ int main(void)
 		test_failure = i;
 		assert(pw_rdma_pool_new(sizes, 3, &pool) < 0 && !pool && test_allocations == 0);
 	}
+	test_failure = 9;
+	assert(pw_rdma_pool_new(sizes, 3, &pool) == -EIO && !pool);
 	test_failure = 8;
 	assert(pw_rdma_pool_new(sizes, 3, &pool) == -EIO && !test_allocations);
 	test_failure = 0;
@@ -34,46 +38,52 @@ int main(void)
 		buffers[i] = (struct spa_buffer){ .n_datas = 1, .datas = &data[i] };
 		ports[i] = (struct pw_rdma_port){ .buffer = &buffers[i], .bytes = 8, .alignment = 4 };
 	}
-	assert(pw_rdma_begin(pool, ports, 1, 2, false) == -EAGAIN);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, false) == -EAGAIN);
 	int saved = data[1].fd;
 	data[1].fd = dup(data[0].fd);
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) < 0 && !ports[0].address);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) < 0 && !ports[0].address);
 	close(data[1].fd);
 	data[1].fd = saved;
 	data[2].chunk = data[1].chunk;
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) == -EINVAL);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) == -EINVAL);
 	data[2].chunk = &chunks[2];
 	data[2].mapoffset = 12;
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) < 0);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) < 0);
 	data[2].mapoffset = 1;
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) < 0);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) < 0);
 	data[2].mapoffset = 4;
 	struct spa_meta timeline = { .type = SPA_META_SyncTimeline };
 	buffers[0].metas = &timeline;
 	buffers[0].n_metas = 1;
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) < 0);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) < 0);
 	buffers[0].n_metas = 0;
 	chunks[0].flags = SPA_CHUNK_FLAG_CORRUPTED;
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) < 0);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) < 0);
 	chunks[0].flags = 0;
 	saved = data[0].fd;
 	data[0].fd = open("/dev/null", O_RDONLY);
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) == -EXDEV);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) == -EXDEV);
 	close(data[0].fd);
 	data[0].fd = saved;
 	assert(test_flushes == 0);
 	test_failure = 7;
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) == -EIO && !ports[2].address);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) == -EIO && !ports[2].address);
 	test_failure = 0;
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) == 0 && test_flushes == 2);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) == 0 && test_flushes == 2);
 	assert(ports[0].address % sysconf(_SC_PAGESIZE) == 8);
 	assert(pw_rdma_pool_destroy(pool) == -EBUSY);
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) == -EBUSY);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) == -EBUSY);
+	struct pw_rdma_pool *other;
+	assert(pw_rdma_pool_new(sizes, 3, &other) == 0);
+	assert(ports[0].stream && ports[0].stream == ports[2].stream);
+	assert((uintptr_t)test_last_stream != ports[0].stream);
+	assert(pw_rdma_pool_destroy(other) == 0);
 	assert(pw_rdma_finish(pool, false) == 0 && !chunks[1].size && !chunks[2].size);
+	assert((uintptr_t)test_last_stream == ports[0].stream);
 	assert(pw_rdma_finish(pool, true) < 0);
 	float request[2] = { 0.5f, -1.25f }, response[2];
 	assert(pwrite(data[0].fd, request, sizeof(request), 8) == sizeof(request));
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) == 0);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) == 0);
 	/* The CPU double maps the simulated device addresses into this process. */
 	for (int i = 0; i < 2; i++)
 		for (int k = 1; k <= 2; k++)
@@ -86,10 +96,10 @@ int main(void)
 		assert(response[0] == request[0] * k && response[1] == request[1] * k);
 	}
 	chunks[1].size = chunks[2].size = 0;
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) == 0);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) == 0);
 	test_failure = 8;
 	assert(pw_rdma_finish(pool, true) == -EIO && !chunks[1].size && !chunks[2].size);
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) < 0);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) < 0);
 	for (int i = 0; i < 3; i++) close(data[i].fd);
 	assert(pw_rdma_pool_destroy(pool) < 0 && test_allocations == 3);
 	test_failure = 0;
@@ -100,7 +110,7 @@ int main(void)
 	assert(pw_rdma_pool_new(sizes, 3, &pool) == 0);
 	for (int i = 0; i < 3; i++)
 		data[i].fd = pw_rdma_pool_export(pool, i);
-	assert(pw_rdma_begin(pool, ports, 1, 2, true) == 0 && test_flushes == flushes);
+	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) == 0 && test_flushes == flushes);
 	assert(pw_rdma_finish(pool, false) == 0);
 	for (int i = 0; i < 3; i++) close(data[i].fd);
 	assert(pw_rdma_pool_destroy(pool) == 0 && !test_allocations);

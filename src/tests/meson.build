@@ -499,6 +499,24 @@ endif
 # CPU stand-in only. Do not link the driver or depend on a GPU at test time.
 if (host_machine.system() == 'linux' and cc.sizeof('void *') == 8 and
     cc.has_header('cuda.h') and cc.has_header_symbol('cuda.h', 'CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE'))
+  if is_variable('ndarray_filter_graph') and is_variable('spa_filter_graph_plugin_ndarray_example')
+    test('pw-test-rdma-chain', executable('pw-test-rdma-chain',
+      ['test-rdma-chain.c', 'rdma-test-driver.c', '../pipewire/rdma.c'],
+      c_args : ['-DPW_HAVE_GPUDIRECT'],
+      dependencies : [spa_dep, dl_lib, mathlib, pipewire_dep, pthread_lib],
+      link_with : ndarray_filter_graph,
+      include_directories : [configinc, pipewire_inc, includes_inc]),
+      args : [spa_filter_graph_plugin_ndarray_example.full_path()],
+      depends : [spa_support_lib, spa_filter_graph_plugin_ndarray_example],
+      env : ['PIPEWIREAO_SPA_PLUGIN_DIR=@0@'.format(spa_dep.get_variable('plugindir'))])
+  endif
+  test('pw-test-rdma-admission', executable('pw-test-rdma-admission',
+    ['test-ndarray-filter-admission.c', 'rdma-test-driver.c', '../pipewire/rdma.c'],
+    c_args : ['-DPW_HAVE_GPUDIRECT', '-DPW_TEST_RDMA'],
+    dependencies : [pipewire_dep],
+    include_directories : [pipewire_inc, includes_inc]),
+    depends : [spa_support_lib],
+    env : ['PIPEWIREAO_SPA_PLUGIN_DIR=@0@'.format(spa_dep.get_variable('plugindir'))])
   test('pw-test-rdma', executable('pw-test-rdma',
     ['test-rdma.c', 'rdma-test-driver.c', '../pipewire/rdma.c'],
     c_args : ['-DPW_HAVE_GPUDIRECT'],

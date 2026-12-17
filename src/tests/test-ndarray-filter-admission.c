@@ -127,6 +127,7 @@ static int owner_process(void *data,
 	} else if (fixture->retain_first_output) {
 		spa_assert_se(outputs[0].data == fixture->first_output);
 	}
+	memcpy(outputs[0].data, inputs[0].data, sizeof(float));
 	fixture->callbacks++;
 	return 0;
 }
@@ -587,9 +588,68 @@ static void test_mapped_dmabuf(void)
 }
 #endif
 
+#ifdef PW_TEST_RDMA
+static void test_staged_rdma(void)
+{
+	extern int test_failure;
+	struct test_fixture fixture;
+	struct test_buffer input, output;
+	struct pw_rdma_pool *pool;
+	uint32_t sizes[] = { 4, 4, 4, 4 };
+	float value = 2.5f, observed;
+
+	init_fixture(&fixture, 0);
+	init_buffer(&input, 0);
+	init_buffer(&output, 0);
+	spa_assert_se(pw_rdma_pool_new(sizes, 4, &pool) == 0);
+	input.data.type = SPA_DATA_DmaBuf;
+	input.data.data = NULL;
+	input.data.flags = SPA_DATA_FLAG_READABLE;
+	input.data.fd = pw_rdma_pool_export(pool, 2);
+	spa_assert_se(pwrite(input.data.fd, &value, 4, 0) == 4);
+	spa_assert_se(pw_rdma_stage_new(pool, 1, 1, &fixture.filter.stage) == 0);
+	spa_assert_se(pw_rdma_stage_port(fixture.filter.stage, 0, 4) == 0);
+	spa_assert_se(pw_rdma_stage_port(fixture.filter.stage, 1, 4) == 0);
+	spa_assert_se(pw_rdma_pool_destroy(pool) == -EBUSY);
+	struct port_data port = { .port = &fixture.output };
+	output.data.type = 1u << SPA_DATA_DmaBuf;
+	filter_add_buffer(&fixture.filter, &port, &output.pw);
+	spa_assert_se(output.data.type == SPA_DATA_DmaBuf && !output.data.data);
+	int fd = output.data.fd;
+	make_available(&fixture.output_queue, &output);
+	fixture.retain_first_output = true;
+	for (unsigned i = 0; i < 5; i++) {
+		input.chunk.flags = i == 2 ? SPA_CHUNK_FLAG_CORRUPTED : 0;
+		if (i == 2 || i == 4)
+			make_available(&fixture.output_queue, &output);
+		if (i == 4)
+			test_failure = 10;
+		make_available(&fixture.input_queue, &input);
+		process(&fixture.filter, NULL);
+		spa_assert_se(input.pw.buffer == &input.spa && output.pw.buffer == &output.spa);
+		spa_assert_se(output.chunk.size == (i == 1 || i == 3 ? 4 : 0));
+		spa_assert_se(fixture.output_queue.n_returned == (i == 0 ? 0 : i < 3 ? 1 : 2));
+		spa_assert_se(pread(fd, &observed, 4, 0) == 4);
+		spa_assert_se(observed == (i == 0 ? 0 : value));
+	}
+	spa_assert_se(fixture.callbacks == 4 && fixture.input_queue.n_returned == 4);
+	spa_assert_se(atomic_load(&fixture.filter.error) == -EIO);
+	test_failure = 0;
+	pw_rdma_stage_remove(fixture.filter.stage, &output.pw);
+	spa_assert_se(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+	pw_rdma_stage_destroy(fixture.filter.stage);
+	close(input.data.fd);
+	spa_assert_se(pw_rdma_pool_destroy(pool) == 0);
+	clear_fixture(&fixture);
+}
+#endif
+
 int main(int argc SPA_UNUSED, char *argv[] SPA_UNUSED)
 {
 	pw_init(NULL, NULL);
+#ifdef PW_TEST_RDMA
+	test_staged_rdma();
+#endif
 #ifdef __linux__
 	test_mapped_dmabuf();
 #endif

@@ -1,4 +1,4 @@
-# Device-only GPUDirect RDMA handoff
+# GPUDirect RDMA handoff
 
 The optional API in `pipewire/rdma.h` lends device addresses to a dedicated
 coordinator. It requires a 64-bit Linux build with `-Dgpudirect=true`, CUDA
@@ -21,16 +21,18 @@ pool. Keep them separate from the CPU-mapped ndarray callbacks.
    Supply one plane per buffer, NULL data, a live exported FD, the appropriate
    access flag, and an exact input chunk size or zero output size. Enforce
    format, schema, contiguous layout and frame identity before beginning.
-4. Pass inputs followed by outputs to `pw_rdma_begin`. Addresses include both
+4. Pass inputs followed by outputs to `pw_rdma_begin_stream`. Addresses include both
    map and chunk offsets. Admission checks FD identity, access, capacity,
    alignment, distinct allocations, implicit fences and context. Explicit
    timelines are unsupported. The host flushes peer writes when device ordering
    requires it. On failure, submit nothing. A pending peer returns `-EAGAIN`.
-5. Submit graph work in the owning context. Keep all storage and descriptors
+5. Each port carries the same borrowed nonblocking CUDA stream. Submit all
+   device access on that stream, or join other streams to it with events
+   before returning. Never retain or destroy the borrowed stream. Keep all storage and descriptors
    exclusively borrowed. Call `pw_rdma_finish` exactly once after success,
-   rejection or application failure. It synchronizes the **entire primary
-   context** before setting completed sizes as a group. This can block and
-   includes unrelated streams. Never call it on an RT data loop.
+   rejection or application failure. It waits for the pool stream before
+   setting completed sizes as a group. A stream wait can block. Use a
+   dedicated coordinator for direct execution.
 6. Queue or notify the peer only after accepted completion. Discard leaves
    sizes zero but does not undo device writes or controller state. Use a
    transactional graph and distinct uncommitted output slots. On a failed
@@ -51,3 +53,38 @@ Deployment qualification still requires real peer registration, CQ completion,
 write visibility, buffer rotation, fault injection and timing on the target
 PCIe topology. Neither the mapped DMA-BUF option nor a successful CPU test
 demonstrates a direct hardware path.
+
+## Staged synchronous graph hosts
+
+The stock ndarray hosts accept FD-only boundaries with pinned host scratch.
+Prepare 2 to 64 complete sets of slots in external port order, inputs followed
+by outputs in each set. For one input and one output, input slots are 0, 2,
+… and output slots are 1, 3, … in C. Each slot must cover its port extent.
+Export the input slots **before** attaching the pool. The upstream producer
+must allocate its output buffers from those duplicates. The stock filter
+allocates its own rotating output DMA-BUFs from the matching output slots.
+Use a trusted peer that queues or returns buffers only after its completion
+queue confirms DMA has stopped. PipeWire readiness cannot establish this.
+
+- Construct an ndarray filter with `pw_ndarray_filter_new_staged`.
+- For the FGN module, install the pool temporarily with
+  `pw_context_set_object(context, "PipeWireAO:RDMA:Pool", pool)` while
+  loading with `pipewireao.ndarray.staged-rdma = true`. Clear the entry
+  immediately after loading, including on failure.
+
+The module or filter exclusively owns the pool loan until destruction. Keep
+the primary context current during preparation. Use synchronous, complete
+data ports with fixed calibration. Deferred completion, mapped DMA-BUFs,
+FIFO, independent inputs, parameter ports and FGN feedback bridges are
+excluded. The data loop pushes the pool context, orders peer writes, stages
+inputs D2H and waits before calling the normal host graph. Available outputs
+are copied H2D before the second stream wait and queueing. A CUDA graph
+using host inputs and outputs can incur its own additional copies. This is
+a blocking interoperability path without an RTC latency guarantee. An error
+after execution can invalidate publication without rolling back graph state.
+Stop the peer, tear down the graph and deregister before releasing the pool.
+
+The CPU tests `pw-test-rdma-admission` and `pw-test-rdma-chain` drive the
+stock callbacks with controlled queues and deferred mock copies. The latter
+also accepts a graph configuration argument for an external Float32 identity
+plugin with four elements, a single input and a single output.

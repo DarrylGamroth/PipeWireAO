@@ -20,6 +20,9 @@ struct pw_rdma_port {
 	uint32_t bytes;
 	uint32_t alignment;
 	uint64_t address;
+	/** Borrowed nonblocking CUstream, identical for every port. Submit all
+	 * accesses here or join them to this stream before finish. */
+	uint64_t stream;
 };
 
 /** Create device allocations in the current primary context. All calls are
@@ -33,7 +36,7 @@ int pw_rdma_pool_export(struct pw_rdma_pool *pool, uint32_t index);
 /** On a dedicated coordinator after observing peer completion, validate all
  * borrowed DMA-BUFs, order peer writes and lend addresses. The caller holds
  * exclusive buffer loans until finish and enforces negotiated formats. */
-int pw_rdma_begin(struct pw_rdma_pool *pool, struct pw_rdma_port *ports,
+int pw_rdma_begin_stream(struct pw_rdma_pool *pool, struct pw_rdma_port *ports,
 		uint32_t n_inputs, uint32_t n_outputs, bool peer_complete);
 
 /** Wait for local work before committing all output chunk sizes or discarding
