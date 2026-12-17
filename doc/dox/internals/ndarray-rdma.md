@@ -1,9 +1,38 @@
 # GPUDirect RDMA handoff
 
+## Choose the buffer path
+
+| Boundary storage | FGN module setting | Callback payload | Transfers at the boundary |
+| --- | --- | --- | --- |
+| MemPtr or MemFd | Default | Host memory | CUDA processing may upload and download |
+| [CPU-mappable DMA-BUF](filter-graph-ndarray.md#mapped-dma-buf-transport-on-linux) | `pipewireao.ndarray.mapped-dmabuf = true` | Host mapping | Cache synchronization around access, plus any accelerator transfers |
+| Pool DMA-BUF with a host processor | `pipewireao.ndarray.staged-rdma = true` | Pinned host scratch | Device to host on input, host to device on publication |
+| Pool DMA-BUF with a device processor | `pipewireao.ndarray.device-rdma = true` | Device addresses and a borrowed stream | Device copies or status transfers may remain |
+
+Choose at most one setting. Both pool modes need the same GPUDirect
+capabilities and exclusive pool attachment. Staging cannot make a GPU
+without RDMA support eligible. For such systems use ordinary host memory
+or a CPU-mappable exporter. The module rejects pool modes with a deferred
+completion timeout or feedback bridges. Only direct mode supports FIFO
+or independent inputs among the two pool modes.
+
+## Build and admission
+
 The optional API in `pipewire/rdma.h` lends device addresses to a dedicated
 coordinator. It requires a 64-bit Linux build with `-Dgpudirect=true`, CUDA
 driver headers with PCIe DMA-BUF range export, and the CUDA driver library.
 The default build exports the same functions and returns `-ENOTSUP`.
+
+A successful build alone does not establish that the driver can export
+an allocation. Check the return value before exporting any descriptors.
+
+| Operation and error | What to check |
+| --- | --- |
+| Pool creation, `-ENODEV` | Make the CUDA primary context current on the calling thread. |
+| Pool creation, `-ENOTSUP` | Check the build option, GPU RDMA and DMA-BUF capabilities, and write ordering or host flush support. |
+| Host attachment, `-EINVAL` | Supply complete rotations of the active input and output ports, with 2–64 rotations and at most 4096 slots total. |
+| Begin, `-EAGAIN` | Keep the buffers private. Retry only after confirming peer completion and fence readiness. |
+| Finish failed | Withhold all outputs and quarantine the loans. Follow the teardown procedure below. |
 
 The coordinator owns graph preparation, admission, metadata, deadlines and
 buffer queuing. This API does not install a PipeWire transport module or
@@ -42,11 +71,20 @@ pool. Keep them separate from the CPU-mapped ndarray callbacks.
 
 ## CPU-only validation
 
-With suitable CUDA headers on the compiler search path, build and run
-`meson test -C build pw-test-rdma`. The test links the implementation directly
-against `src/tests/rdma-test-driver.c`. It uses shared memfd pages to simulate
-device storage. It never links the CUDA driver. Never install the test provider.
-The test covers allocation rollback, admission, visibility policy, payload
+On 64-bit Linux, put CUDA headers defining
+`CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE` on the compiler include path
+before configuring Meson. Use a separate build directory.
+
+```sh
+meson setup build-loans -Dauto_features=disabled -Dflatpak=disabled \
+  -Dtests=enabled -Dspa-plugins=enabled -Dsupport=enabled -Dgpudirect=false
+meson test -C build-loans --print-errorlogs pw-test-rdma pw-test-rdma-admission
+```
+
+The tests compile the device implementation directly
+against `src/tests/rdma-test-driver.c`. They use shared memfd pages to simulate
+device storage. They never link the CUDA driver. Never install the test provider.
+The tests cover allocation rollback, admission, visibility policy, payload
 offsets, rejection, publication and failed completion.
 
 Deployment qualification still requires real peer registration, CQ completion,
@@ -118,7 +156,13 @@ PipeWireAO drains before returning loans. A persistent drain failure retains
 the affected resources until process exit. Use a separate process for recovery.
 
 With the CPU driver double, set `PW_TEST_UDMABUF=1` to export sealed memfd
-backing through /dev/udmabuf. The test peer maps real DMA-BUFs and brackets
-access with DMA_BUF_IOCTL_SYNC. Pass a graph configuration followed by
+backing through `/dev/udmabuf`. The test peer maps real DMA-BUFs and brackets
+access with `DMA_BUF_IOCTL_SYNC`. To repeat the two CPU tests with real descriptors, use
+
+```sh
+PW_TEST_UDMABUF=1 meson test -C build-loans --print-errorlogs pw-test-rdma pw-test-rdma-admission
+```
+
+For a separate FGN integration check, pass a graph configuration followed by
 `device` to pw-test-rdma-chain to exercise a device identity chain.
 These tests exercise file descriptors and callback ordering only.
