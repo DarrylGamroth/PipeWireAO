@@ -495,3 +495,13 @@ if have_cpp
     )
   endif
 endif
+
+# CPU stand-in only. Do not link the driver or depend on a GPU at test time.
+if (host_machine.system() == 'linux' and cc.sizeof('void *') == 8 and
+    cc.has_header('cuda.h') and cc.has_header_symbol('cuda.h', 'CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE'))
+  test('pw-test-rdma', executable('pw-test-rdma',
+    ['test-rdma.c', 'rdma-test-driver.c', '../pipewire/rdma.c'],
+    c_args : ['-DPW_HAVE_GPUDIRECT'],
+    dependencies : [spa_dep],
+    include_directories : [pipewire_inc, includes_inc]))
+endif

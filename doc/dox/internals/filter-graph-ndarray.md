@@ -1175,3 +1175,6 @@ nodes and feedback bridges. The filter-chain module latches processing off
 until a stopped reset zeroes every bridge and resets every node. Stop/start
 alone preserves this latch. Hosts must exclude feedback groups when other
 nodes can suppress a commit by skipping work or rejecting a sample.
+
+See [Device-only GPUDirect RDMA handoff](ndarray-rdma.md) for the optional
+coordinator API and its ownership and completion requirements.
