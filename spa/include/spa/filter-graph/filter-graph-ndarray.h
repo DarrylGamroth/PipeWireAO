@@ -18,6 +18,24 @@ extern "C" {
 /** Opaque synchronous ndarray filter graph. */
 struct spa_fgn_graph;
 
+/** Device extension for stateless unary nodes preserving sample metadata.
+ * No host callback or fallback is permitted after device preparation.
+ * Callback addresses and stream are borrowed until the host waits. */
+typedef int (*spa_fgn_device_copy_t)(uint64_t, uint64_t, uint64_t, uint32_t);
+struct spa_fgn_device {
+	void *state;
+	int (*submit)(void *state, uint64_t stream, uint64_t src, uint64_t dst,
+			uint32_t input_bytes, uint32_t output_bytes, spa_fgn_device_copy_t copy);
+	void (*destroy)(void *state);
+};
+typedef int (*spa_fgn_prepare_device_t)(const struct spa_fgn_descriptor *,
+		struct spa_fgn_device *);
+int spa_fgn_graph_prepare_device(struct spa_fgn_graph *graph, void *data,
+		int (*scratch)(void *, uint32_t, uint64_t *), spa_fgn_device_copy_t copy);
+int spa_fgn_graph_process_device(struct spa_fgn_graph *graph,
+		struct spa_buffer *const inputs[], uint32_t n_inputs,
+		struct spa_buffer *const outputs[], uint32_t n_outputs, uint64_t stream);
+
 /** Capabilities visible from one admitted node's public contract. */
 enum spa_fgn_node_capability {
 	SPA_FGN_NODE_CAPABILITY_NONE = 0,

@@ -1382,7 +1382,11 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 				&impl->process_trace,
 				impl->n_inputs > 0 ? impl->process_inputs[0] : NULL);
 #endif
-		res = (impl->stage ? spa_fgn_graph_process_checked : spa_fgn_graph_process)(impl->graph,
+		uint64_t stream = pw_rdma_stage_stream(impl->stage);
+		res = stream ? spa_fgn_graph_process_device(impl->graph,
+				impl->process_inputs, impl->n_inputs,
+				impl->process_outputs, impl->n_outputs, stream) :
+			(impl->stage ? spa_fgn_graph_process_checked : spa_fgn_graph_process)(impl->graph,
 				impl->process_inputs, impl->n_inputs,
 				impl->process_outputs, impl->n_outputs);
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
@@ -1995,8 +1999,12 @@ static void impl_destroy(struct impl *impl)
 #endif
 	if (impl->parameter_loop != NULL)
 		pw_thread_loop_destroy(impl->parameter_loop);
-	if (impl->graph != NULL)
-		spa_fgn_graph_free(impl->graph);
+	if (impl->graph != NULL) {
+		if (pw_rdma_stage_quiescent(impl->stage))
+			spa_fgn_graph_free(impl->graph);
+		else
+			pw_log_error("device stream failed to drain, retaining graph until process exit");
+	}
 	if (impl->completion_fd >= 0)
 		close(impl->completion_fd);
 	clear_feedback_bridges(impl);
@@ -2177,15 +2185,24 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 		goto error;
 	}
 	impl->mapped_dmabuf = ndarray_dmabuf_enabled(impl->filter);
-	if (pw_properties_get_bool(pw_filter_get_properties(impl->filter, NULL),
-			"pipewireao.ndarray.staged-rdma", false)) {
+	const struct pw_properties *props = pw_filter_get_properties(impl->filter, NULL);
+	bool device = pw_properties_get_bool(props, "pipewireao.ndarray.device-rdma", false);
+	bool staged = pw_properties_get_bool(props, "pipewireao.ndarray.staged-rdma", false);
+	if (device || staged) {
 		struct pw_rdma_pool *pool = pw_context_get_object(context, "PipeWireAO:RDMA:Pool");
 		res = -ENOTSUP;
-		if (!pool || timeout_ns || impl->mapped_dmabuf || impl->fifo_inputs ||
+		if ((device && staged) || !pool || timeout_ns || impl->mapped_dmabuf || impl->fifo_inputs ||
 		    impl->independent_inputs || impl->n_feedback_bridges)
 			goto error;
 		if ((res = pw_rdma_stage_new(pool, impl->n_inputs, impl->n_outputs, &impl->stage)) < 0)
 			goto error;
+		if (device) {
+			pw_rdma_stage_device(impl->stage);
+			res = spa_fgn_graph_prepare_device(impl->graph, impl->stage,
+					pw_rdma_stage_scratch, pw_rdma_device_copy);
+			if (res < 0)
+				goto error;
+		}
 	}
 	if (timeout_ns) {
 		res = pw_filter_enable_completion(impl->filter, timeout_ns,

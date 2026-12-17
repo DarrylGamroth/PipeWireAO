@@ -30,6 +30,8 @@ SPA_EXPORT
 int pw_rdma_stage_begin(struct pw_rdma_stage *stage, struct pw_buffer **inputs,
 		struct pw_buffer **outputs) { return -ENOTSUP; }
 SPA_EXPORT
+bool pw_rdma_stage_quiescent(struct pw_rdma_stage *stage) { return true; }
+SPA_EXPORT
 int pw_rdma_stage_end(struct pw_rdma_stage *stage, bool publish) { return -ENOTSUP; }
 SPA_EXPORT
 void pw_rdma_stage_destroy(struct pw_rdma_stage *stage) {}
@@ -40,6 +42,15 @@ int pw_rdma_stage_add(struct pw_rdma_stage *stage, uint32_t output, struct pw_bu
 { return -ENOTSUP; }
 SPA_EXPORT
 void pw_rdma_stage_remove(struct pw_rdma_stage *stage, struct pw_buffer *loan) {}
+SPA_EXPORT
+void pw_rdma_stage_device(struct pw_rdma_stage *stage) {}
+SPA_EXPORT
+uint64_t pw_rdma_stage_stream(struct pw_rdma_stage *stage) { return 0; }
+SPA_EXPORT
+int pw_rdma_stage_scratch(void *stage, uint32_t bytes, uint64_t *address) { return -ENOTSUP; }
+SPA_EXPORT
+int pw_rdma_device_copy(uint64_t stream, uint64_t dst, uint64_t src, uint32_t bytes)
+{ return -ENOTSUP; }
 #else
 #include <cuda.h>
 #include <fcntl.h>
@@ -62,7 +73,13 @@ struct allocation {
 	uint32_t size;
 };
 
+struct scratch {
+	struct scratch *next;
+	CUdeviceptr ptr;
+};
+
 struct pw_rdma_pool {
+	struct scratch *scratch;
 	CUcontext context;
 	CUdevice device;
 	CUstream stream;
@@ -105,6 +122,13 @@ static int allocate(CUstream stream, struct allocation *s, size_t bytes, size_t 
 
 static int release_slots(struct pw_rdma_pool *pool)
 {
+	while (pool->scratch) {
+		struct scratch *s = pool->scratch;
+		if (cuMemFree(s->ptr) != CUDA_SUCCESS)
+			return -EIO;
+		pool->scratch = s->next;
+		free(s);
+	}
 	for (uint32_t i = 0; i < pool->count; i++) {
 		struct allocation *s = &pool->slots[i];
 		if (s->fd >= 0) {
@@ -357,6 +381,7 @@ struct staged_buffer {
 };
 
 struct pw_rdma_stage {
+	bool device;
 	struct pw_rdma_pool *pool;
 	uint32_t inputs, count;
 	struct pw_rdma_port *ports;
@@ -421,7 +446,7 @@ int pw_rdma_stage_port(struct pw_rdma_stage *stage, uint32_t index, uint32_t byt
 	if (!current(pool))
 		return -EXDEV;
 	/* Pinned scratch belongs to the pool, even after a failed stream wait. */
-	if (!slot->host && cuMemAllocHost(&slot->host, slot->capacity) != CUDA_SUCCESS)
+	if (!stage->device && !slot->host && cuMemAllocHost(&slot->host, slot->capacity) != CUDA_SUCCESS)
 		return -ENOMEM;
 	stage->ports[index].bytes = bytes;
 	stage->ports[index].alignment = 1;
@@ -474,6 +499,46 @@ void pw_rdma_stage_remove(struct pw_rdma_stage *stage, struct pw_buffer *loan)
 	}
 }
 
+SPA_EXPORT
+void pw_rdma_stage_device(struct pw_rdma_stage *stage)
+{
+	stage->device = true;
+}
+
+SPA_EXPORT
+uint64_t pw_rdma_stage_stream(struct pw_rdma_stage *stage)
+{
+	return stage && stage->device && stage->pool->active ?
+		(uintptr_t)stage->pool->stream : 0;
+}
+
+SPA_EXPORT
+int pw_rdma_stage_scratch(void *data, uint32_t bytes, uint64_t *address)
+{
+	struct pw_rdma_stage *stage = data;
+	struct pw_rdma_pool *pool = stage->pool;
+	if (!stage->device || !current(pool) || !bytes)
+		return -EINVAL;
+	struct scratch *s = calloc(1, sizeof(*s));
+	if (!s || cuMemAlloc(&s->ptr, bytes) != CUDA_SUCCESS) {
+		free(s);
+		return -ENOMEM;
+	}
+	s->next = pool->scratch;
+	pool->scratch = s;
+	*address = s->ptr;
+	return 0;
+}
+
+SPA_EXPORT
+int pw_rdma_device_copy(uint64_t stream, uint64_t dst, uint64_t src, uint32_t bytes)
+{
+	if (!stream || !dst || !src || !bytes)
+		return -EINVAL;
+	return cuMemcpyDtoDAsync(dst, src, bytes, (CUstream)(uintptr_t)stream) == CUDA_SUCCESS ?
+		0 : -EIO;
+}
+
 static int leave_stage(struct pw_rdma_stage *stage, int res)
 {
 	CUcontext context;
@@ -518,6 +583,13 @@ int pw_rdma_stage_begin(struct pw_rdma_stage *stage, struct pw_buffer **inputs,
 			.flags = SPA_DATA_FLAG_READWRITE, .fd = -1, .maxsize = port->bytes,
 			.data = pool->slots[i].host, .chunk = &b->chunk };
 		b->buffer.datas = &b->data;
+		if (stage->device) {
+			/* Address-only views for layout checks and device callbacks.
+			 * Never pass these to a host processor. */
+			b->data.type = SPA_DATA_DmaBuf;
+			b->data.data = (void *)(uintptr_t)port->address;
+			continue;
+		}
 		if (i < stage->inputs &&
 		    !(b->chunk.flags & (SPA_CHUNK_FLAG_EMPTY | SPA_CHUNK_FLAG_CORRUPTED)) &&
 		    cuMemcpyDtoHAsync(b->data.data, port->address,
@@ -526,7 +598,7 @@ int pw_rdma_stage_begin(struct pw_rdma_stage *stage, struct pw_buffer **inputs,
 			break;
 		}
 	}
-	if (res < 0 || cuStreamSynchronize(pool->stream) != CUDA_SUCCESS) {
+	if (res < 0 || (!stage->device && cuStreamSynchronize(pool->stream) != CUDA_SUCCESS)) {
 		finish_stream(pool, false);
 		pool->failed = true;
 		return leave_stage(stage, -EIO);
@@ -534,6 +606,19 @@ int pw_rdma_stage_begin(struct pw_rdma_stage *stage, struct pw_buffer **inputs,
 	for (uint32_t i = 0; i < stage->count; i++)
 		stage->buffers[i].loan->buffer = &stage->buffers[i].buffer;
 	return 0;
+}
+
+SPA_EXPORT
+bool pw_rdma_stage_quiescent(struct pw_rdma_stage *stage)
+{
+	CUcontext context;
+	if (!stage || !stage->device || !stage->pool->failed)
+		return true;
+	if (cuCtxPushCurrent(stage->pool->context) != CUDA_SUCCESS)
+		return false;
+	CUresult res = cuStreamSynchronize(stage->pool->stream);
+	return cuCtxPopCurrent(&context) == CUDA_SUCCESS && context == stage->pool->context &&
+		res == CUDA_SUCCESS;
 }
 
 SPA_EXPORT
@@ -549,7 +634,7 @@ int pw_rdma_stage_end(struct pw_rdma_stage *stage, bool publish)
 		if (publish && i >= stage->inputs && b->chunk.size && b->chunk.size != stage->ports[i].bytes)
 			res = -EMSGSIZE;
 	}
-	for (uint32_t i = stage->inputs; publish && !res && i < stage->count; i++) {
+	for (uint32_t i = stage->inputs; !stage->device && publish && !res && i < stage->count; i++) {
 		struct pw_rdma_port *port = &stage->ports[i];
 		if (!stage->buffers[i].chunk.size)
 			continue;

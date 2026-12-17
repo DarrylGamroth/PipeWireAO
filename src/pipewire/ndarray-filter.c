@@ -119,6 +119,7 @@ struct pw_ndarray_filter {
 	bool completion_enabled, publication_granted;
 	bool mapped_dmabuf;
 	struct pw_rdma_stage *stage;
+	pw_ndarray_device_process_t device_process;
 	int pending_sync_error;
 	struct pw_filter *filter;
 	struct spa_source *error_event;
@@ -1430,7 +1431,12 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 			filter->output_buffers, filter->n_outputs)) < 0)
 		goto error;
 	filter->in_process = true;
-	res = filter->events.process(filter->user_data,
+	if (filter->device_process)
+		res = filter->device_process(filter->user_data, pw_rdma_stage_stream(filter->stage),
+				filter->process_inputs, filter->n_data_inputs,
+				filter->process_outputs, filter->n_outputs);
+	else
+		res = filter->events.process(filter->user_data,
 			filter->process_inputs, filter->n_data_inputs,
 			filter->process_outputs, filter->n_outputs);
 	filter->in_process = false;
@@ -2168,12 +2174,20 @@ SPA_EXPORT
 int pw_ndarray_filter_new_staged(const struct pw_ndarray_filter_config *config,
 		struct pw_rdma_pool *pool, struct pw_ndarray_filter **result)
 {
+	return pw_ndarray_filter_new_device(config, pool, NULL, result);
+}
+
+SPA_EXPORT
+int pw_ndarray_filter_new_device(const struct pw_ndarray_filter_config *config,
+		struct pw_rdma_pool *pool, pw_ndarray_device_process_t device_process,
+		struct pw_ndarray_filter **result)
+{
 	struct pw_ndarray_filter *filter;
 	struct pw_properties *properties;
 	uint32_t i;
 	int res;
 
-	if (result == NULL)
+	if (result == NULL || (device_process && !pool))
 		return -EINVAL;
 	*result = NULL;
 	if ((filter = calloc(1, sizeof(*filter))) == NULL)
@@ -2269,6 +2283,10 @@ int pw_ndarray_filter_new_staged(const struct pw_ndarray_filter_config *config,
 		if ((res = pw_rdma_stage_new(pool, filter->n_data_inputs, filter->n_outputs,
 				&filter->stage)) < 0)
 			goto error;
+		if (device_process) {
+			filter->device_process = device_process;
+			pw_rdma_stage_device(filter->stage);
+		}
 		for (i = 0; i < filter->n_ports; i++) {
 			struct ndarray_port *port = i < filter->n_data_inputs ?
 				filter->data_inputs[i] : filter->outputs[i - filter->n_data_inputs];

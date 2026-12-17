@@ -82,7 +82,8 @@ int main(void)
 	assert((uintptr_t)test_last_stream == ports[0].stream);
 	assert(pw_rdma_finish(pool, true) < 0);
 	float request[2] = { 0.5f, -1.25f }, response[2];
-	assert(pwrite(data[0].fd, request, sizeof(request), 8) == sizeof(request));
+	extern int test_peer_transfer_at(int, void *, size_t, bool, size_t);
+	assert(test_peer_transfer_at(data[0].fd, request, sizeof(request), true, 8) == 0);
 	assert(pw_rdma_begin_stream(pool, ports, 1, 2, true) == 0);
 	/* The CPU double maps the simulated device addresses into this process. */
 	for (int i = 0; i < 2; i++)
@@ -92,7 +93,7 @@ int main(void)
 	assert(!chunks[1].size && !chunks[2].size);
 	assert(pw_rdma_finish(pool, true) == 0 && chunks[1].size == 8 && chunks[2].size == 8);
 	for (int k = 1; k <= 2; k++) {
-		assert(pread(data[k].fd, response, sizeof(response), 4) == sizeof(response));
+		assert(test_peer_transfer_at(data[k].fd, response, sizeof(response), false, 4) == 0);
 		assert(response[0] == request[0] * k && response[1] == request[1] * k);
 	}
 	chunks[1].size = chunks[2].size = 0;

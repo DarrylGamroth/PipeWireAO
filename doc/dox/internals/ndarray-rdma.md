@@ -88,3 +88,21 @@ The CPU tests `pw-test-rdma-admission` and `pw-test-rdma-chain` drive the
 stock callbacks with controlled queues and deferred mock copies. The latter
 also accepts a graph configuration argument for an external Float32 identity
 plugin with four elements, a single input and a single output.
+
+## Direct device callbacks
+
+Select `pipewireao.ndarray.device-rdma = true` with the same scoped pool
+and synchronous restrictions as staged mode. Each stateless unary FGN
+node must export `spa_fgn_prepare_device_v1`. Preparation rejects unsupported
+nodes, groups and feedback. Internal edges use pool-owned device scratch.
+For native filters use `pw_ndarray_filter_new_device`. Only the device
+callback may interpret the loan addresses as device pointers. Submit all
+work on its borrowed stream and never retain addresses beyond completion.
+PipeWireAO drains before returning loans. A persistent drain failure retains
+the affected resources until process exit. Use a separate process for recovery.
+
+With the CPU driver double, set `PW_TEST_UDMABUF=1` to export sealed memfd
+backing through /dev/udmabuf. The test peer maps real DMA-BUFs and brackets
+access with DMA_BUF_IOCTL_SYNC. Pass a graph configuration followed by
+`device` to pw-test-rdma-chain to exercise a device identity chain.
+These tests exercise file descriptors and callback ordering only.

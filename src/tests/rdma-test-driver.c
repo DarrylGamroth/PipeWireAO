@@ -2,12 +2,20 @@
 /* SPDX-License-Identifier: MIT */
 /* Link this CPU double directly with rdma.c. Never install it as libcuda. */
 #include <cuda.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <linux/dma-buf.h>
+#if __has_include(<linux/udmabuf.h>)
+#include <linux/udmabuf.h>
+#endif
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
+int test_device_copies, test_host_copies, test_pinned;
 int test_flushes, test_syncs, test_failure, test_allocations;
 CUresult cuCtxGetCurrent(CUcontext *p)
 {
@@ -72,7 +80,7 @@ CUresult cuMemGetHandleForAddressRange(void *out, CUdeviceptr p, size_t bytes,
 	    flags != CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE ||
 	    (test_failure == 6 && test_allocations == 2))
 		return CUDA_ERROR_INVALID_VALUE;
-	int fd = memfd_create("rdma-test", MFD_CLOEXEC);
+	int fd = memfd_create("rdma-test", MFD_CLOEXEC | MFD_ALLOW_SEALING);
 	if (fd < 0) return CUDA_ERROR_OUT_OF_MEMORY;
 	*(int *)out = fd;
 	/* Only replace the pages reserved above for this allocation. */
@@ -82,8 +90,49 @@ CUresult cuMemGetHandleForAddressRange(void *out, CUdeviceptr p, size_t bytes,
 	    mmap((void *)(uintptr_t)p, bytes, PROT_READ | PROT_WRITE,
 		    MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED)
 		return CUDA_ERROR_UNKNOWN;
+	if (getenv("PW_TEST_UDMABUF")) {
+#ifdef UDMABUF_CREATE
+		int dev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+		if (dev < 0) return CUDA_ERROR_UNKNOWN;
+		struct udmabuf_create req = {
+			.memfd = fd, .flags = UDMABUF_FLAGS_CLOEXEC, .size = bytes,
+		};
+		int dma = fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) < 0 ? -1 :
+			ioctl(dev, UDMABUF_CREATE, &req);
+		close(dev);
+		if (dma < 0) return CUDA_ERROR_UNKNOWN;
+		close(fd);
+		*(int *)out = dma;
+#else
+		return CUDA_ERROR_NOT_SUPPORTED;
+#endif
+	}
 	return CUDA_SUCCESS;
 }
+
+int test_peer_transfer_at(int fd, void *payload, size_t bytes, bool write, size_t offset)
+{
+	struct dma_buf_sync sync = { .flags = write ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ };
+	bool dma = getenv("PW_TEST_UDMABUF") != NULL;
+	void *map = mmap(NULL, bytes + offset, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (map == MAP_FAILED)
+		return -1;
+	int res = dma ? ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) : 0;
+	if (!res) {
+		if (write) memcpy((char *)map + offset, payload, bytes);
+		else memcpy(payload, (char *)map + offset, bytes);
+		sync.flags |= DMA_BUF_SYNC_END;
+		if (dma) res = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+	}
+	munmap(map, bytes + offset);
+	return res;
+}
+
+int test_peer_transfer(int fd, void *payload, size_t bytes, bool write)
+{
+	return test_peer_transfer_at(fd, payload, bytes, write, 0);
+}
+
 CUresult cuFlushGPUDirectRDMAWrites(CUflushGPUDirectRDMAWritesTarget target,
 		CUflushGPUDirectRDMAWritesScope scope)
 {
@@ -138,6 +187,7 @@ CUresult cuStreamSynchronize(CUstream stream)
 }
 CUresult cuMemAllocHost(void **p, size_t bytes)
 {
+	test_pinned++;
 	*p = malloc(bytes);
 	return *p ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
 }
@@ -146,10 +196,17 @@ CUresult cuCtxPushCurrent(CUcontext ctx) { return CUDA_SUCCESS; }
 CUresult cuCtxPopCurrent(CUcontext *ctx) { return cuCtxGetCurrent(ctx); }
 CUresult cuMemcpyDtoHAsync(void *dst, CUdeviceptr src, size_t bytes, CUstream stream)
 {
+	test_host_copies++;
 	return enqueue(stream, dst, (void *)(uintptr_t)src, bytes);
 }
 CUresult cuMemcpyHtoDAsync(CUdeviceptr dst, const void *src, size_t bytes, CUstream stream)
 {
+	test_host_copies++;
 	if (test_failure == 10) return CUDA_ERROR_UNKNOWN;
 	return enqueue(stream, (void *)(uintptr_t)dst, src, bytes);
+}
+CUresult cuMemcpyDtoDAsync(CUdeviceptr dst, CUdeviceptr src, size_t bytes, CUstream stream)
+{
+	test_device_copies++;
+	return enqueue(stream, (void *)(uintptr_t)dst, (const void *)(uintptr_t)src, bytes);
 }

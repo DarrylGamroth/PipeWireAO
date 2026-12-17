@@ -39,6 +39,10 @@ int pw_rdma_pool_export(struct pw_rdma_pool *pool, uint32_t index);
 int pw_rdma_begin_stream(struct pw_rdma_pool *pool, struct pw_rdma_port *ports,
 		uint32_t n_inputs, uint32_t n_outputs, bool peer_complete);
 
+/** Queue an exact device copy on a borrowed pool stream. The caller must
+ * supply disjoint valid device ranges and keep both loans until finish. */
+int pw_rdma_device_copy(uint64_t stream, uint64_t dst, uint64_t src, uint32_t bytes);
+
 /** Wait for local work before committing all output chunk sizes or discarding
  * the frame. On error quarantine all loans and stop the peer before teardown. */
 int pw_rdma_finish(struct pw_rdma_pool *pool, bool publish);

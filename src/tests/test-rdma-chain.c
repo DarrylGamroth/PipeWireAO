@@ -8,6 +8,8 @@
 #undef pw_filter_queue_buffer
 #undef pw_filter_dequeue_buffer
 
+int test_peer_transfer(int fd, void *payload, size_t bytes, bool write);
+
 static struct pw_buffer *ready[2];
 static int returned[2];
 
@@ -47,7 +49,9 @@ int main(int argc, char **argv)
 	struct spa_buffer buffers[2];
 	struct pw_buffer loans[2];
 	char config[4096];
-	spa_assert_se(argc == 2);
+	spa_assert_se(argc == 2 || argc == 3);
+	bool device = argc == 3 && spa_streq(argv[2], "device");
+	extern int test_device_copies, test_host_copies, test_pinned;
 	pw_init(NULL, NULL);
 	spa_assert_se(pw_rdma_pool_new(sizes, 4, &pool) == 0);
 	for (int i = 0; i < 2; i++) {
@@ -63,6 +67,8 @@ int main(int argc, char **argv)
 	planes[0].fd = pw_rdma_pool_export(pool, 0);
 	planes[1].type = 1u << SPA_DATA_DmaBuf;
 	spa_assert_se(pw_rdma_stage_new(pool, 1, 1, &impl.stage) == 0);
+	if (device)
+		pw_rdma_stage_device(impl.stage);
 	for (int i = 0; i < 2; i++)
 		spa_assert_se(pw_rdma_stage_port(impl.stage, i, 16) == 0);
 	filter_add_buffer(&impl, &out, &loans[1]);
@@ -73,10 +79,13 @@ int main(int argc, char **argv)
 			" config = { shape = [ 4 ] schema = test.vector/1 } } ]"
 			" inputs = [ \"n:in\" ] outputs = [ \"n:out\" ] }", argv[1]);
 	spa_assert_se(spa_fgn_graph_new(argv[1][0] == '{' ? argv[1] : config, &impl.graph) == 0);
+	if (device)
+		spa_assert_se(spa_fgn_graph_prepare_device(impl.graph, impl.stage,
+				pw_rdma_stage_scratch, pw_rdma_device_copy) == 0);
 	spa_assert_se(spa_fgn_graph_activate(impl.graph) == 0);
 	for (int i = 0; i < 3; i++) {
 		float request[] = { i + 0.5f, -1.25f, 3.0f, 0.0f }, result[4];
-		spa_assert_se(pwrite(planes[0].fd, request, 16, 0) == 16);
+		spa_assert_se(test_peer_transfer(planes[0].fd, request, 16, true) == 0);
 		headers[0].seq = i + 1;
 		chunks[0].flags = i == 1 ? SPA_CHUNK_FLAG_CORRUPTED : 0;
 		ready[0] = &loans[0];
@@ -86,11 +95,26 @@ int main(int argc, char **argv)
 		spa_assert_se(returned[0] == i + 1 && returned[1] == (i == 2 ? 2 : 1));
 		spa_assert_se(chunks[1].size == (i == 1 ? 0 : 16));
 		if (i != 1) {
-			spa_assert_se(pread(planes[1].fd, result, 16, 0) == 16);
+			if (device)
+				spa_assert_se(chunks[1].stride == 16);
+			spa_assert_se(test_peer_transfer(planes[1].fd, result, 16, false) == 0);
 			spa_assert_se(memcmp(request, result, 16) == 0);
 		}
 	}
+	if (device) {
+		spa_assert_se(test_device_copies > 0 && !test_pinned && !test_host_copies);
+		printf("%d device copies, %d host copies, %d pinned allocations\n",
+			test_device_copies, test_host_copies, test_pinned);
+	}
+	else
+		spa_assert_se(test_pinned == 2 && test_host_copies == 4);
 	spa_assert_se(spa_fgn_graph_deactivate(impl.graph) == 0);
+	if (!device && argv[1][0] != '{') {
+		/* A plugin without the extension must fail closed after preparation. */
+		spa_assert_se(spa_fgn_graph_prepare_device(impl.graph, impl.stage,
+				pw_rdma_stage_scratch, pw_rdma_device_copy) == -ENOTSUP);
+		spa_assert_se(spa_fgn_graph_activate(impl.graph) == -ENOTSUP);
+	}
 	spa_fgn_graph_free(impl.graph);
 	pw_rdma_stage_destroy(impl.stage);
 	close(planes[0].fd);
