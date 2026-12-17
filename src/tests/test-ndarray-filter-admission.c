@@ -61,16 +61,16 @@ struct test_fixture {
 	struct pw_ndarray_filter filter;
 	struct ndarray_port input;
 	struct ndarray_port output;
-	struct ndarray_port *inputs[1];
-	struct ndarray_port *data_inputs[1];
+	struct ndarray_port *inputs[2];
+	struct ndarray_port *data_inputs[2];
 	struct ndarray_port *outputs[1];
-	struct pw_buffer *input_buffers[1];
-	bool input_available[1];
+	struct pw_buffer *input_buffers[2];
+	bool input_available[2];
 	struct pw_buffer *output_buffers[1];
-	struct pw_ndarray_filter_buffer process_inputs[1];
+	struct pw_ndarray_filter_buffer process_inputs[2];
 	struct pw_ndarray_filter_buffer process_outputs[1];
-	struct memory_region regions[2 * MAX_BUFFER_REGIONS];
-	uint32_t n_regions[2];
+	struct memory_region regions[3 * MAX_BUFFER_REGIONS];
+	uint32_t n_regions[3];
 	struct test_queue input_queue;
 	struct test_queue output_queue;
 	float observed[TEST_CAPACITY];
@@ -597,12 +597,95 @@ static int device_copy(void *data, uint64_t stream,
 {
 	struct test_fixture *fixture = data;
 	spa_assert_se(stream && n_inputs == 1 && n_outputs == 1);
+	if (inputs->flags & PW_NDARRAY_FILTER_BUFFER_FLAG_INPUT_UNAVAILABLE) {
+		spa_assert_se(!inputs->data && fixture->callbacks == 2);
+		fixture->callbacks++;
+		outputs->flags |= PW_NDARRAY_FILTER_BUFFER_FLAG_OUTPUT_UNAVAILABLE;
+		return 0;
+	}
 	if (fixture->callbacks++ == 0) {
 		outputs->flags |= PW_NDARRAY_FILTER_BUFFER_FLAG_OUTPUT_UNAVAILABLE;
 		return 0;
 	}
 	return pw_rdma_device_copy(stream, (uintptr_t)outputs->data,
 			(uintptr_t)inputs->data, inputs->size);
+}
+
+static int sparse_copy(void *data, uint64_t stream,
+		const struct pw_ndarray_filter_buffer *inputs, uint32_t n_inputs,
+		struct pw_ndarray_filter_buffer *outputs, uint32_t n_outputs)
+{
+	struct test_fixture *f = data;
+	uint32_t camera = f->callbacks++;
+	spa_assert_se(camera < 2 && n_inputs == 2 && n_outputs == 1);
+	spa_assert_se(inputs[1 - camera].flags & PW_NDARRAY_FILTER_BUFFER_FLAG_INPUT_UNAVAILABLE);
+	spa_assert_se(!inputs[1 - camera].data && inputs[camera].size == 4);
+	return pw_rdma_device_copy(stream, (uintptr_t)outputs->data,
+			(uintptr_t)inputs[camera].data, 4);
+}
+
+static void test_sparse_device(bool fifo)
+{
+	struct test_fixture f;
+	struct test_buffer input[2], output, gap;
+	struct test_queue second = { 0 };
+	struct pw_rdma_pool *pool;
+	uint32_t sizes[] = { 4, 4, 4, 4, 4, 4 };
+
+	init_fixture(&f, PW_NDARRAY_FILTER_FLAG_INDEPENDENT_INPUTS |
+			(fifo ? PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS : 0));
+	struct ndarray_port camera = f.input;
+	camera.data_index = camera.index = 1;
+	camera.filter_port = &second;
+	f.inputs[1] = f.data_inputs[1] = &camera;
+	f.filter.n_inputs = f.filter.n_data_inputs = 2;
+	f.filter.device_process = sparse_copy;
+	spa_assert_se(pw_rdma_pool_new(sizes, 6, &pool) == 0);
+	int fd[] = { pw_rdma_pool_export(pool, 3), pw_rdma_pool_export(pool, 4) };
+	spa_assert_se(pw_rdma_stage_new(pool, 2, 1, &f.filter.stage) == 0);
+	pw_rdma_stage_device(f.filter.stage, true);
+	for (unsigned i = 0; i < 3; i++)
+		spa_assert_se(pw_rdma_stage_port(f.filter.stage, i, 4) == 0);
+	init_buffer(&output, 0);
+	struct port_data port = { .port = &f.output };
+	output.data.type = 1u << SPA_DATA_DmaBuf;
+	filter_add_buffer(&f.filter, &port, &output.pw);
+	init_buffer(&gap, 0);
+	gap.data.type = SPA_DATA_DmaBuf;
+	gap.data.data = NULL;
+	gap.chunk.size = 0;
+	make_available(&second, &gap);
+	for (unsigned i = 0; i < 2; i++) {
+		float value = 1.5f + i, observed;
+		init_buffer(&input[i], 0);
+		input[i].data.type = SPA_DATA_DmaBuf;
+		input[i].data.data = NULL;
+		input[i].data.flags = SPA_DATA_FLAG_READABLE;
+		input[i].data.fd = fd[i];
+		spa_assert_se(test_peer_transfer(input[i].data.fd, &value, 4, true) == 0);
+		if (i == 1) {
+			if (fifo)
+				input[0].header.flags = SPA_META_HEADER_FLAG_GAP;
+			else
+				input[0].chunk.flags = SPA_CHUNK_FLAG_CORRUPTED;
+			make_available(&f.input_queue, &input[0]);
+		}
+		make_available(i ? &second : &f.input_queue, &input[i]);
+		if (i == 1)
+			make_available(&second, &gap);
+		make_available(&f.output_queue, &output);
+		process(&f.filter, NULL);
+		spa_assert_se(f.callbacks == i + 1 && f.output_queue.n_returned == i + 1);
+		spa_assert_se(test_peer_transfer(output.data.fd, &observed, 4, false) == 0);
+		spa_assert_se(observed == value);
+	}
+	spa_assert_se(second.n_returned == 3 && f.input_queue.n_returned == 2);
+	close(fd[0]);
+	close(fd[1]);
+	pw_rdma_stage_remove(f.filter.stage, &output.pw);
+	pw_rdma_stage_destroy(f.filter.stage);
+	spa_assert_se(pw_rdma_pool_destroy(pool) == 0);
+	clear_fixture(&f);
 }
 
 static void test_rdma(bool device)
@@ -614,7 +697,7 @@ static void test_rdma(bool device)
 	uint32_t sizes[] = { 4, 4, 4, 4 };
 	float value = 2.5f, observed;
 
-	init_fixture(&fixture, 0);
+	init_fixture(&fixture, device ? PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS : 0);
 	init_buffer(&input, 0);
 	init_buffer(&output, 0);
 	spa_assert_se(pw_rdma_pool_new(sizes, 4, &pool) == 0);
@@ -654,7 +737,7 @@ static void test_rdma(bool device)
 		spa_assert_se(test_peer_transfer(fd, &observed, 4, false) == 0);
 		spa_assert_se(observed == (i == 0 ? 0 : value));
 	}
-	spa_assert_se(fixture.callbacks == 4 && fixture.input_queue.n_returned == 4);
+	spa_assert_se(fixture.callbacks == (device ? 5u : 4u) && fixture.input_queue.n_returned == 4);
 	spa_assert_se(atomic_load(&fixture.filter.error) == -EIO);
 	test_failure = 0;
 	if (device)
@@ -674,6 +757,8 @@ int main(int argc SPA_UNUSED, char *argv[] SPA_UNUSED)
 #ifdef PW_TEST_RDMA
 	test_rdma(false);
 	test_rdma(true);
+	test_sparse_device(false);
+	test_sparse_device(true);
 #endif
 #ifdef __linux__
 	test_mapped_dmabuf();

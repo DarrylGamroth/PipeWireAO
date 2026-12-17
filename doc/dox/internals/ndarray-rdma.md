@@ -92,7 +92,7 @@ plugin with four elements, a single input and a single output.
 ## Direct device callbacks
 
 Select `pipewireao.ndarray.device-rdma = true` with the same scoped pool
-and synchronous restrictions as staged mode. Each FGN library must export
+and synchronous completion. Each FGN library must export
 `spa_fgn_prepare_device_v2`. Terminal preparation lends the quiescent instance
 after startup properties have been applied. Fixed parameter ports consume no
 stream loans. Active inputs retain declaration order. Missing independent
@@ -105,7 +105,13 @@ publication or explicitly produce metadata. Rejection withdraws publication.
 On stop the abandon hook discards incomplete work. Reset restores initial state.
 The host supplies CPU metadata separately from device payloads.
 
-For native filters use `pw_ndarray_filter_new_device`. Only the device
+For native filters use `pw_ndarray_filter_new_device`. Device filters support
+FIFO delivery and independent inputs. A missing camera has the input-unavailable
+flag and no payload. Independent delivery skips empty gap buffers. A corrupt
+camera cannot suppress a valid camera in the same cycle. A dependent FIFO
+callback receives rejected blocks as unavailable so it can abandon partial
+state. Check availability before reading addresses or metadata. The standard
+complete-frame path suppresses a rejected cycle. Only the device
 callback may interpret the loan addresses as device pointers. Submit all
 work on its borrowed stream and never retain addresses beyond completion.
 PipeWireAO drains before returning loans. A persistent drain failure retains
