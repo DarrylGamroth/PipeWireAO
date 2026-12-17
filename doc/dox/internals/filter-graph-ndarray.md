@@ -19,6 +19,29 @@ execution, and a `pw_filter` adapter. The adapter exposes the composite as one
 PipeWire node and translates external graph ports to ordinary SPA ndarray
 Format, Buffers, and Meta parameters.
 
+## Mapped DMA-BUF transport on Linux
+
+Set `pipewireao.ndarray.mapped-dmabuf = true` in the ndarray filter-chain
+module arguments or in the client configuration's `filter.properties` before
+creating an ndarray filter. The default remains MemPtr and MemFd. Enabling
+this option adds DMA-BUF to the allowed types on data ports. A peer must
+supply linear, CPU-mappable buffers. Check the negotiated type on each link.
+Parameter ports keep their existing allocation rules.
+
+Supply one plane with a fixed mapping and a readable input or read/write
+output. Use a separate allocation for every output. Finish peer writes before
+handoff and wait for publication before reading results. The host polls the
+implicit fence without waiting and brackets each callback with Linux DMA-BUF
+cache synchronization. Deferred submission consumes the input during submit.
+Completion reacquires the outputs and releases them before publication.
+Synchronization failure is a transport error and suppresses publication.
+Exporter ioctls can sleep. Qualify the exporter and scheduling before RTC use.
+
+Explicit sync timelines and device-only memory are unsupported here.
+GPUDirect RDMA needs a separate device-address interface, a matching exported
+allocation, peer completion and CUDA visibility ordering. Never pass a CUDA
+device address to the host pointer interface.
+
 ## Vocabulary
 
 FGN follows PipeWire filter-chain terminology wherever the two graph hosts
@@ -1152,3 +1175,6 @@ nodes and feedback bridges. The filter-chain module latches processing off
 until a stopped reset zeroes every bridge and resets every node. Stop/start
 alone preserves this latch. Hosts must exclude feedback groups when other
 nodes can suppress a commit by skipping work or rejecting a sample.
+
+See [Device-only GPUDirect RDMA handoff](ndarray-rdma.md) for the optional
+coordinator API and its ownership and completion requirements.

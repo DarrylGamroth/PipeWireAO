@@ -137,3 +137,33 @@ int spa_fgn_prepare_progressive_group(const struct spa_fgn_group_node *nodes,
 		return -EINVAL;
 	return prepare_members(nodes, count);
 }
+
+#include <spa/filter-graph/filter-graph-ndarray.h>
+
+/* CPU driver double. The second frame rejects before any device write. */
+static int device_submit(void *state, uint64_t stream,
+		const struct spa_fgn_device_port *inputs, uint32_t n_inputs,
+		const struct spa_fgn_device_port *outputs, uint32_t n_outputs,
+		struct spa_fgn_device_metadata *metadata, spa_fgn_device_copy_t copy)
+{
+	if (!state || n_inputs != 1 || n_outputs != 1 || metadata->n_inputs != 2 ||
+	    metadata->inputs[1].buffer || inputs[0].bytes != 16 || outputs[0].bytes != 16)
+		return -EINVAL;
+	struct spa_meta_header *h = spa_buffer_find_meta_data(metadata->inputs[0].buffer,
+			SPA_META_Header, sizeof(*h));
+	if (!h)
+		return -EINVAL;
+	if (h->seq == 2)
+		return SPA_FGN_SAMPLE_REJECTED;
+	return copy(stream, outputs[0].address, inputs[0].address, 16);
+}
+
+SPA_EXPORT
+int spa_fgn_prepare_device_v2(const struct spa_fgn_group_node *node, struct spa_fgn_device *device)
+{
+	if (node->descriptor != &rejecting_descriptor || node->n_inputs != 2 ||
+	    node->inputs[1].flags != SPA_FGN_GROUP_INPUT_PARAMETER)
+		return -ENOTSUP;
+	*device = (struct spa_fgn_device){ .state = node->instance, .submit = device_submit };
+	return 0;
+}

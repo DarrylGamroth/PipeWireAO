@@ -24,6 +24,8 @@
 #include <spa/utils/string.h>
 
 #include <pipewire/keys.h>
+#include <pipewire/ndarray-dmabuf.h>
+#include <pipewire/ndarray-rdma.h>
 #include <pipewire/main-loop.h>
 #include <pipewire/ndarray-filter.h>
 #include <pipewire/pipewire.h>
@@ -115,6 +117,10 @@ struct pw_ndarray_filter {
 	struct pw_main_loop *main_loop;
 	bool main_loop_entered;
 	bool completion_enabled, publication_granted;
+	bool mapped_dmabuf;
+	struct pw_rdma_stage *stage;
+	pw_ndarray_device_process_t device_process;
+	int pending_sync_error;
 	struct pw_filter *filter;
 	struct spa_source *error_event;
 	struct spa_source *fifo_process_event;
@@ -576,20 +582,21 @@ static struct spa_pod *build_format(struct spa_pod_builder *builder,
 }
 
 static int build_port_params(struct spa_pod_builder *builder,
-		const struct ndarray_port *port, const struct spa_pod **params)
+		const struct ndarray_port *port, const struct spa_pod **params, bool mapped)
 {
 	uint32_t n_params = 3, i;
+	int32_t depth = port->filter->stage ? pw_rdma_stage_depth(port->filter->stage) : 64;
 	struct spa_pod_frame frame;
 
 	params[0] = build_format(builder, SPA_PARAM_EnumFormat, &port->format);
 	spa_pod_builder_push_object(builder, &frame, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
 	spa_pod_builder_add(builder,
-			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 64),
+			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(SPA_MIN(4, depth), 2, depth),
 			SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
 			SPA_PARAM_BUFFERS_size, SPA_POD_Int((int32_t)port->size),
 			SPA_PARAM_BUFFERS_stride, SPA_POD_Int(port->stride),
 			SPA_PARAM_BUFFERS_dataType,
-			SPA_POD_CHOICE_FLAGS_Int((1u << SPA_DATA_MemPtr) | (1u << SPA_DATA_MemFd)), 0);
+			SPA_POD_CHOICE_FLAGS_Int(port->filter->stage ? 1u << SPA_DATA_DmaBuf : ndarray_memory_types(mapped)), 0);
 	spa_pod_builder_add(builder, SPA_PARAM_BUFFERS_metaType,
 			SPA_POD_Int(1u << SPA_META_Header), 0);
 	params[1] = spa_pod_builder_pop(builder, &frame);
@@ -622,7 +629,8 @@ static int add_port(struct pw_ndarray_filter *filter,
 	struct port_data *data;
 	int n_params;
 
-	if ((n_params = build_port_params(&builder, port, params)) < 0)
+	if ((n_params = build_port_params(&builder, port, params,
+			filter->mapped_dmabuf && !(port->flags & PW_NDARRAY_FILTER_PORT_FLAG_PARAMETER))) < 0)
 		return n_params;
 	properties = pw_properties_new(PW_KEY_PORT_NAME, port->name,
 			PW_KEY_MEDIA_TYPE, "Application", NULL);
@@ -633,7 +641,9 @@ static int add_port(struct pw_ndarray_filter *filter,
 	data = pw_filter_add_port(filter->filter,
 			port->direction == SPA_DIRECTION_INPUT
 				? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT,
-			PW_FILTER_PORT_FLAG_MAP_BUFFERS, sizeof(*data), properties,
+			filter->stage ? (port->direction == SPA_DIRECTION_OUTPUT ?
+				PW_FILTER_PORT_FLAG_ALLOC_BUFFERS : PW_FILTER_PORT_FLAG_NONE) :
+				PW_FILTER_PORT_FLAG_MAP_BUFFERS, sizeof(*data), properties,
 			params, n_params);
 	if (data == NULL)
 		return errno != 0 ? -errno : -ENOMEM;
@@ -1093,7 +1103,7 @@ static bool data_buffer_absent(const struct pw_buffer *buffer)
 	    (uintptr_t)spa_buffer->datas % _Alignof(struct spa_data) != 0)
 		return false;
 	data = &spa_buffer->datas[0];
-	return data->data != NULL && data->chunk != NULL &&
+	return (data->data != NULL || data->type == SPA_DATA_DmaBuf) && data->chunk != NULL &&
 		(uintptr_t)data->chunk % _Alignof(struct spa_chunk) == 0 &&
 		data->chunk->offset <= data->maxsize && data->chunk->size == 0;
 }
@@ -1179,14 +1189,21 @@ static int publish_outputs(struct pw_ndarray_filter *filter, bool fifo_inputs)
 	for (i = 0; i < filter->n_outputs; i++)
 		if ((res = validate_completed_output(filter->outputs[i],
 				filter->output_buffers[i],
-				&filter->process_outputs[i])) < 0)
+				&filter->process_outputs[i])) < 0) {
+			if (filter->stage && pw_rdma_stage_end(filter->stage, false) < 0)
+				return -EIO;
 			return res;
+		}
+	for (i = 0; i < filter->n_outputs; i++)
+		if (!(filter->process_outputs[i].flags & PW_NDARRAY_FILTER_BUFFER_FLAG_OUTPUT_UNAVAILABLE))
+			commit_output(filter->outputs[i], filter->output_buffers[i],
+					&filter->process_outputs[i]);
+	if (filter->stage && (res = pw_rdma_stage_end(filter->stage, true)) < 0)
+		return res;
 	for (i = 0; i < filter->n_outputs; i++) {
 		if (filter->process_outputs[i].flags &
 		    PW_NDARRAY_FILTER_BUFFER_FLAG_OUTPUT_UNAVAILABLE)
 			continue;
-		commit_output(filter->outputs[i], filter->output_buffers[i],
-				&filter->process_outputs[i]);
 		if (fifo_inputs)
 			ingress_trace_add(filter, 'O', filter->outputs[i],
 					filter->output_buffers[i], 0);
@@ -1218,6 +1235,15 @@ static void result_ready(void *data, bool current)
 		if (res < 0)
 			current = false;
 	}
+	struct ndarray_access access = { 0 };
+	if (filter->pending_sync_error < 0) {
+		res = filter->pending_sync_error;
+		filter->pending_sync_error = 0;
+		current = false;
+	}
+	if (current && filter->mapped_dmabuf && (res = ndarray_begin_access(&access,
+			NULL, 0, filter->output_buffers, filter->n_outputs)) < 0)
+		current = false;
 	filter->publication_granted = false;
 	filter->in_process = true;
 	int result = filter->events.process(filter->user_data, NULL, 0,
@@ -1225,6 +1251,9 @@ static void result_ready(void *data, bool current)
 	filter->in_process = false;
 	if (res == 0)
 		res = result;
+	int sync_res = ndarray_end_access(&access);
+	if (sync_res < 0)
+		res = sync_res;
 	if (res == 0 && current) {
 		/* A deferred callback must publish its entire set under one
 		 * grant, or mark every output unavailable. */
@@ -1247,7 +1276,7 @@ SPA_EXPORT
 int pw_ndarray_filter_enable_completion(struct pw_ndarray_filter *filter,
 		uint64_t timeout_ns, uint64_t margin_ns)
 {
-	if (!filter || filter->connected || filter->n_data_inputs != 1 ||
+	if (!filter || filter->stage || filter->connected || filter->n_data_inputs != 1 ||
 	    filter->n_outputs == 0 || filter->n_parameter_inputs ||
 	    (filter->flags & (PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS |
 		PW_NDARRAY_FILTER_FLAG_INDEPENDENT_INPUTS)))
@@ -1283,7 +1312,9 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 	uint32_t i, region = 0;
 	int res;
 
-	if (!atomic_load_explicit(&filter->prepared, memory_order_acquire) ||
+	bool staged = false;
+	if (((filter->stage || filter->mapped_dmabuf) && atomic_load_explicit(&filter->error, memory_order_acquire)) ||
+	    !atomic_load_explicit(&filter->prepared, memory_order_acquire) ||
 	    atomic_load_explicit(&filter->destroying, memory_order_acquire))
 		return;
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
@@ -1306,12 +1337,16 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 		} else {
 			while ((next = pw_filter_dequeue_buffer(
 					port->filter_port)) != NULL) {
+				bool absent = (filter->flags & PW_NDARRAY_FILTER_FLAG_INDEPENDENT_INPUTS) &&
+						data_buffer_absent(next);
+				if (filter->device_process && absent) {
+					pw_filter_queue_buffer(port->filter_port, next);
+					continue;
+				}
 				if (buffer != NULL)
 					pw_filter_queue_buffer(port->filter_port, buffer);
 				buffer = next;
-				available = !((filter->flags &
-					PW_NDARRAY_FILTER_FLAG_INDEPENDENT_INPUTS) &&
-					data_buffer_absent(next));
+				available = !absent;
 			}
 			filter->input_buffers[port->data_index] = buffer;
 			filter->input_available[port->data_index] = available;
@@ -1340,19 +1375,59 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 		return;
 	}
 
+	if (filter->stage) {
+		res = pw_rdma_stage_begin(filter->stage, filter->input_buffers, filter->output_buffers);
+		if (res < 0) {
+			signal_process_error(filter, res);
+			return;
+		}
+		staged = true;
+	}
+	bool valid = false, invalid = false;
 	for (i = 0; i < filter->n_data_inputs; i++, region++) {
 		if (!filter->input_available[i]) {
 			filter->n_buffer_regions[region] = 0;
 			project_unavailable_input(&filter->process_inputs[i]);
 			continue;
 		}
-		if ((res = collect_buffer_regions(filter->input_buffers[i],
+		struct spa_buffer *buffer = filter->input_buffers[i]->buffer;
+		bool rejected = staged && (buffer->datas->chunk->flags &
+				(SPA_CHUNK_FLAG_EMPTY | SPA_CHUNK_FLAG_CORRUPTED));
+		filter->n_buffer_regions[region] = 0;
+		if (!rejected && (res = collect_buffer_regions(filter->input_buffers[i],
 				filter->data_inputs[i], false,
 				&filter->buffer_regions[region * MAX_BUFFER_REGIONS],
-				&filter->n_buffer_regions[region])) < 0 ||
-		    (res = project_buffer(filter->input_buffers[i], filter->data_inputs[i],
+				&filter->n_buffer_regions[region])) < 0)
+			goto error;
+		if (!rejected && filter->device_process) {
+			const struct spa_meta_header *header = spa_buffer_find_meta_data(
+					buffer, SPA_META_Header, sizeof(*header));
+			rejected = header && (header->flags &
+					(SPA_META_HEADER_FLAG_GAP | SPA_META_HEADER_FLAG_CORRUPTED));
+		}
+		if (rejected) {
+			filter->input_available[i] = false;
+			project_unavailable_input(&filter->process_inputs[i]);
+			invalid = true;
+			continue;
+		}
+		if ((res = project_buffer(filter->input_buffers[i], filter->data_inputs[i],
 				false, &filter->process_inputs[i])) < 0)
 			goto error;
+		valid = true;
+	}
+	/* Independent cameras can still contribute. A FIFO consumer must
+	 * see a missing block to abandon its partial acquisition. */
+	if (invalid && ((filter->flags & PW_NDARRAY_FILTER_FLAG_INDEPENDENT_INPUTS) ?
+			!valid : !fifo_inputs)) {
+		if ((res = pw_rdma_stage_end(filter->stage, false)) < 0)
+			signal_process_error(filter, res);
+		else {
+			recycle_inputs(filter);
+			if (fifo_inputs)
+				schedule_fifo_backlog(filter);
+		}
+		return;
 	}
 	for (i = 0; i < filter->n_outputs; i++, region++) {
 		if ((res = collect_buffer_regions(filter->output_buffers[i],
@@ -1376,11 +1451,28 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 			if (filter->input_available[i])
 				ingress_trace_add(filter, 'G', filter->data_inputs[i],
 						filter->input_buffers[i], 0);
+	struct ndarray_access access = { 0 };
+	if (filter->mapped_dmabuf && (res = ndarray_begin_access(&access,
+			filter->input_buffers, filter->n_data_inputs,
+			filter->output_buffers, filter->n_outputs)) < 0)
+		goto error;
 	filter->in_process = true;
-	res = filter->events.process(filter->user_data,
+	if (filter->device_process)
+		res = filter->device_process(filter->user_data, pw_rdma_stage_stream(filter->stage),
+				filter->process_inputs, filter->n_data_inputs,
+				filter->process_outputs, filter->n_outputs);
+	else
+		res = filter->events.process(filter->user_data,
 			filter->process_inputs, filter->n_data_inputs,
 			filter->process_outputs, filter->n_outputs);
 	filter->in_process = false;
+	int sync_res = ndarray_end_access(&access);
+	if (sync_res < 0) {
+		if (filter->completion_enabled && pw_filter_completion_pending(filter->filter))
+			filter->pending_sync_error = sync_res;
+		else
+			res = sync_res;
+	}
 	if (fifo_inputs)
 		for (i = 0; i < filter->n_data_inputs; i++)
 			if (filter->input_available[i])
@@ -1396,14 +1488,23 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 		recycle_inputs(filter);
 		return;
 	}
-	if ((res = publish_outputs(filter, fifo_inputs)) < 0)
+	if ((res = publish_outputs(filter, fifo_inputs)) < 0) {
+		if (staged) {
+			signal_process_error(filter, res);
+			return;
+		}
 		goto error;
+	}
 	recycle_inputs(filter);
 	if (fifo_inputs)
 		schedule_fifo_backlog(filter);
 	return;
 
 error:
+	if (staged && pw_rdma_stage_end(filter->stage, false) < 0) {
+		signal_process_error(filter, -EIO);
+		return;
+	}
 	clear_output_chunks(filter);
 	signal_process_error(filter, res);
 	recycle_inputs(filter);
@@ -1940,6 +2041,19 @@ static int invalidate_retained_buffer_on_data_loop(
 	return 0;
 }
 
+static void filter_add_buffer(void *data, void *port_data, struct pw_buffer *buffer)
+{
+	struct pw_ndarray_filter *filter = data;
+	if (!filter->stage || !port_data)
+		return;
+	struct ndarray_port *port = ((struct port_data *)port_data)->port;
+	if (port && port->direction == SPA_DIRECTION_OUTPUT) {
+		int res = pw_rdma_stage_add(filter->stage, port->index, buffer);
+		if (res < 0)
+			pw_filter_set_error(filter->filter, res, "can't allocate RDMA output");
+	}
+}
+
 static void filter_remove_buffer(void *data, void *port_data,
 		struct pw_buffer *buffer)
 {
@@ -1950,6 +2064,8 @@ static void filter_remove_buffer(void *data, void *port_data,
 	bool stopped;
 	int res;
 
+	if (filter->stage && buffer)
+		pw_rdma_stage_remove(filter->stage, buffer);
 	if (data_port == NULL || data_port->port == NULL || buffer == NULL ||
 	    atomic_load_explicit(&filter->destroying, memory_order_acquire))
 		return;
@@ -1989,6 +2105,7 @@ static const struct pw_filter_events filter_events = {
 	.destroy = filter_destroyed,
 	.state_changed = filter_state_changed,
 	.param_changed = filter_param_changed,
+	.add_buffer = filter_add_buffer,
 	.remove_buffer = filter_remove_buffer,
 	.process = process,
 };
@@ -2068,6 +2185,7 @@ static void free_filter(struct pw_ndarray_filter *filter)
 	free(filter->node_name);
 	if (filter->initialized)
 		pw_deinit();
+	pw_rdma_stage_destroy(filter->stage);
 	free(filter);
 }
 
@@ -2075,12 +2193,27 @@ SPA_EXPORT
 int pw_ndarray_filter_new(const struct pw_ndarray_filter_config *config,
 		struct pw_ndarray_filter **result)
 {
+	return pw_ndarray_filter_new_staged(config, NULL, result);
+}
+
+SPA_EXPORT
+int pw_ndarray_filter_new_staged(const struct pw_ndarray_filter_config *config,
+		struct pw_rdma_pool *pool, struct pw_ndarray_filter **result)
+{
+	return pw_ndarray_filter_new_device(config, pool, NULL, result);
+}
+
+SPA_EXPORT
+int pw_ndarray_filter_new_device(const struct pw_ndarray_filter_config *config,
+		struct pw_rdma_pool *pool, pw_ndarray_device_process_t device_process,
+		struct pw_ndarray_filter **result)
+{
 	struct pw_ndarray_filter *filter;
 	struct pw_properties *properties;
 	uint32_t i;
 	int res;
 
-	if (result == NULL)
+	if (result == NULL || (device_process && !pool))
 		return -EINVAL;
 	*result = NULL;
 	if ((filter = calloc(1, sizeof(*filter))) == NULL)
@@ -2165,6 +2298,28 @@ int pw_ndarray_filter_new(const struct pw_ndarray_filter_config *config,
 	if (filter->filter == NULL) {
 		res = errno != 0 ? -errno : -ENOMEM;
 		goto error;
+	}
+	filter->mapped_dmabuf = ndarray_dmabuf_enabled(filter->filter);
+	if (pool) {
+		res = -ENOTSUP;
+		if (filter->mapped_dmabuf || filter->n_parameter_inputs ||
+		    (!device_process && (filter->flags & (PW_NDARRAY_FILTER_FLAG_INDEPENDENT_INPUTS |
+			    PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS))))
+			goto error;
+		if ((res = pw_rdma_stage_new(pool, filter->n_data_inputs, filter->n_outputs,
+				&filter->stage)) < 0)
+			goto error;
+		if (device_process) {
+			filter->device_process = device_process;
+			pw_rdma_stage_device(filter->stage,
+					filter->flags & PW_NDARRAY_FILTER_FLAG_INDEPENDENT_INPUTS);
+		}
+		for (i = 0; i < filter->n_ports; i++) {
+			struct ndarray_port *port = i < filter->n_data_inputs ?
+				filter->data_inputs[i] : filter->outputs[i - filter->n_data_inputs];
+			if ((res = pw_rdma_stage_port(filter->stage, i, port->size)) < 0)
+				goto error;
+		}
 	}
 	for (i = 0; i < filter->n_ports; i++)
 		if ((res = add_port(filter, &filter->ports[i])) < 0)
