@@ -1537,7 +1537,7 @@ static void check_properties(struct pw_impl_node *node)
 		}
 	}
 	node->row_transport = row_transport;
-	if (node->row_transport && node->rt.reliable_event == NULL) {
+	if (node->row_transport && !is_poll_driver(node) && node->rt.reliable_event == NULL) {
 		int res = pw_loop_locked(node->data_loop, add_reliable_event,
 				SPA_ID_INVALID, NULL, 0, node);
 		if (res < 0) {
@@ -2169,6 +2169,32 @@ static int poll_process_node(void *data)
 				SPA_ATOMIC_LOAD(activation->status) !=
 				PW_NODE_ACTIVATION_FINISHED)
 			return 0;
+		/* Poll loops cannot register the eventfd used by ordinary row
+		 * drivers. Service acknowledgements and retained-input retries on
+		 * the owner thread, including cycles with no new camera data. */
+		if (SPA_UNLIKELY(node->row_transport)) {
+			struct pw_node_target *target;
+
+			/* Do not produce the first row during a driver handover.
+			 * node_ready would skip followers still on the old clock. */
+			spa_list_for_each(target, &node->rt.target_list, link)
+				if (target->active && target->node != node && target->activation &&
+				    SPA_ATOMIC_LOAD(target->activation->active_driver_id) != node->info.id)
+					return 0;
+			if (!pw_impl_node_reliable_cycle_complete(node))
+				return 0;
+			flush_reliable_input_returns(node);
+			if (SPA_ATOMIC_LOAD(node->rt.reliable_release_pending))
+				return 0;
+			flush_reliable_retry(node);
+			if (driver_has_borrowed_row(node) && !node->rt.reliable_retry_dispatched)
+				return 0;
+			/* A publication-window retry still owns the staged row. */
+			if (driver_has_source_row(node)) {
+				status = SPA_STATUS_HAVE_DATA;
+				goto publish;
+			}
+		}
 		spa_list_for_each(port, &node->rt.output_mix, rt.node_link)
 			needs_returns |= pw_impl_port_collect_poll_buffers(port);
 		status = spa_node_process_fast(node->node);
@@ -2178,20 +2204,26 @@ static int poll_process_node(void *data)
 			/* Consumers can return loans even after the output pool fills. */
 			status = SPA_STATUS_NEED_DATA;
 		}
-		if (status < 0) {
-			if (SPA_ATOMIC_CAS(node->poll_error, 0, status)) {
-				struct pw_loop *main_loop =
-					pw_context_get_main_loop(node->context);
+publish:
+		if (status >= 0) {
+			int res;
 
-				(void) spa_system_eventfd_write(main_loop->system,
-						node->poll_error_source.fd, 1);
-			}
-			return status;
+			pw_log_trace_fp("%p: polled driver %s produced status:%d",
+					node, node->name, status);
+			res = node_ready(node, status);
+			if (!node->row_transport || res >= 0)
+				return 1;
+			if (res == -EBUSY)
+				return 0;
+			status = res;
 		}
-		pw_log_trace_fp("%p: polled driver %s produced status:%d",
-				node, node->name, status);
-		node_ready(node, status);
-		return 1;
+		if (SPA_ATOMIC_CAS(node->poll_error, 0, status)) {
+			struct pw_loop *main_loop = pw_context_get_main_loop(node->context);
+
+			(void) spa_system_eventfd_write(main_loop->system,
+					node->poll_error_source.fd, 1);
+		}
+		return status;
 	}
 	if (SPA_ATOMIC_LOAD(activation->status) != PW_NODE_ACTIVATION_TRIGGERED)
 		return 0;

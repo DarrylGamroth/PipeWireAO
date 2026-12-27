@@ -26,6 +26,7 @@
 #include <pipewire/keys.h>
 #include <pipewire/ndarray-dmabuf.h>
 #include <pipewire/ndarray-rdma.h>
+#include <pipewire/ndarray-row-view.h>
 #include <pipewire/main-loop.h>
 #include <pipewire/ndarray-filter.h>
 #include <pipewire/pipewire.h>
@@ -87,6 +88,7 @@ struct memory_region {
 struct pw_ndarray_filter;
 
 struct ndarray_port {
+	struct ndarray_row_view row_view;
 	struct pw_ndarray_filter *filter;
 	uint32_t index;
 	uint32_t data_index;
@@ -582,7 +584,7 @@ static struct spa_pod *build_format(struct spa_pod_builder *builder,
 }
 
 static int build_port_params(struct spa_pod_builder *builder,
-		const struct ndarray_port *port, const struct spa_pod **params, bool mapped)
+		struct ndarray_port *port, const struct spa_pod **params, bool mapped)
 {
 	uint32_t n_params = 3, i;
 	int32_t depth = port->filter->stage ? pw_rdma_stage_depth(port->filter->stage) : 64;
@@ -590,10 +592,15 @@ static int build_port_params(struct spa_pod_builder *builder,
 
 	params[0] = build_format(builder, SPA_PARAM_EnumFormat, &port->format);
 	spa_pod_builder_push_object(builder, &frame, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
+	port->row_view = ndarray_row_view_init(
+			port->direction == SPA_DIRECTION_INPUT && (port->filter->flags & PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS) &&
+			!port->filter->stage && !mapped && !(port->flags & PW_NDARRAY_FILTER_PORT_FLAG_PARAMETER),
+			port->format.schema, port->format.element_type, port->format.layout,
+			port->format.n_dimensions, port->size, port->stride);
+	ndarray_add_buffer_size(builder, &port->row_view);
 	spa_pod_builder_add(builder,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(SPA_MIN(4, depth), 2, depth),
 			SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size, SPA_POD_Long((int64_t)port->size),
 			SPA_PARAM_BUFFERS_stride, SPA_POD_Long((int64_t)port->stride),
 			SPA_PARAM_BUFFERS_dataType,
 			SPA_POD_CHOICE_FLAGS_Int(port->filter->stage ? 1u << SPA_DATA_DmaBuf : ndarray_memory_types(mapped)), 0);
@@ -740,7 +747,8 @@ static int collect_buffer_regions(struct pw_buffer *pw_buffer,
 	payload = (uintptr_t)data->data + data->chunk->offset;
 	if (payload % element_size != 0)
 		return -EINVAL;
-	if (!output && (data->chunk->size < port->size ||
+	if (!output && (!ndarray_row_view_valid(&port->row_view, buffer) ||
+	    data->chunk->size < port->size ||
 	    data->chunk->size > data->maxsize - data->chunk->offset))
 		return -EMSGSIZE;
 	for (i = 0; i < buffer->n_metas; i++) {

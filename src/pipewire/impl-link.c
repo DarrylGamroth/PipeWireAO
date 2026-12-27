@@ -1075,8 +1075,16 @@ static void output_remove(struct pw_impl_link *this)
 	pw_impl_port_recalc_latency(port);
 	pw_impl_port_recalc_tag(port);
 
-	/* we don't clear output buffers when the link goes away. They will get
-	 * cleared when the node goes to suspend */
+	/* Ordinary output pools survive until suspend. A polling row source
+	 * may still be waiting for an ID from the only reader that could
+	 * return it. Withdraw that pool before another reader can bind it. */
+	if (!port->destroying && port->node->row_transport &&
+	    SPA_FLAG_IS_SET(port->node->spa_flags, SPA_NODE_FLAG_POLL_DRIVER) &&
+	    port->buffers.n_buffers && spa_list_is_empty(&port->links)) {
+		int res = pw_impl_port_set_param(port, SPA_PARAM_Format, 0, NULL);
+		if (res < 0)
+			pw_log_warn("%p: failed to withdraw row pool: %s", port, spa_strerror(res));
+	}
 	pw_impl_port_release_mix(port, mix);
 
 	pw_work_queue_cancel(impl->work, info, SPA_ID_INVALID);
@@ -1672,7 +1680,9 @@ struct pw_impl_link *pw_context_create_link(struct pw_context *context,
 
 	this->rt.out_mix.poll_buffers = this->rt.in_mix.poll_buffers =
 		pw_impl_port_uses_poll_buffers(output);
-	if (this->rt.in_mix.poll_buffers && (input_node->remote || output_node->remote)) {
+	if ((this->rt.in_mix.poll_buffers ||
+	     (output_node->row_transport && SPA_FLAG_IS_SET(output_node->spa_flags, SPA_NODE_FLAG_POLL_DRIVER))) &&
+	    (input_node->remote || output_node->remote)) {
 		/* A link to the same client can be created before it revokes this
 		 * link. Keep their shared I/O storage distinct. */
 		impl->poll_io = pw_mempool_alloc(context->pool,

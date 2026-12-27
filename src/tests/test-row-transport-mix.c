@@ -754,6 +754,13 @@ static void test_row_output_mode(void)
 	set_output_mode(output, "refcounted");
 	expect_output_mode(output, OUTPUT_MODE_RELIABLE, tee_process_reliable);
 
+	/* Polling row sources have no exchange-ID fallback. */
+	producer.spa_flags = SPA_NODE_FLAG_POLL_DRIVER;
+	set_output_mode(output, "fast");
+	expect_output_mode(output, OUTPUT_MODE_RELIABLE, tee_process_reliable);
+	spa_assert_se(!pw_impl_port_uses_poll_buffers(output));
+	producer.spa_flags = 0;
+
 	/* Row transport can be enabled after port configuration, before any links. */
 	producer.row_transport = false;
 	set_output_mode(output, "refcounted");
@@ -761,6 +768,8 @@ static void test_row_output_mode(void)
 	producer.row_transport = true;
 	spa_assert_se(pw_impl_port_init_mix(output, &send) == 0);
 	expect_output_mode(output, OUTPUT_MODE_RELIABLE, tee_process_reliable);
+	struct pw_impl_port_mix second = { 0 };
+	spa_assert_se(pw_impl_port_init_mix(output, &second) == -EBUSY);
 	output->destroying = true;
 	spa_assert_se(pw_impl_port_release_mix(output, &send) == 0);
 	output->node = NULL;
