@@ -29,6 +29,7 @@ pipewire_headers = [
   'impl-module.h',
   'module.h',
   'ndarray-filter.h',
+  'rdma.h',
   'impl-node.h',
   'node.h',
   'permission.h',
@@ -70,6 +71,7 @@ pipewire_sources = [
   'mem.c',
   'impl-module.c',
   'ndarray-filter.c',
+  'rdma.c',
   'impl-node.c',
   'impl-factory.c',
   'impl-metadata.c',
@@ -108,13 +110,20 @@ if host_machine.system() == 'linux'
   ]
 endif
 
+rdma_deps = []
+if get_option('gpudirect')
+  assert(host_machine.system() == 'linux' and cc.sizeof('void *') == 8, 'GPUDirect requires 64-bit Linux')
+  rdma_deps += [cc.find_library('cuda', required: true)]
+  libpipewire_c_args += ['-DPW_HAVE_GPUDIRECT']
+endif
+
 libpipewire = shared_library(pipewire_name, pipewire_sources,
   version : libversion,
   soversion : soversion,
   c_args : libpipewire_c_args,
   include_directories : [pipewire_inc, configinc, includes_inc],
   install : true,
-  dependencies : [spa_dep, dl_lib, rt_lib, mathlib, pthread_lib, libintl_dep, atomic_dep, ],
+  dependencies : rdma_deps + [spa_dep, dl_lib, rt_lib, mathlib, pthread_lib, libintl_dep, atomic_dep, ],
 )
 
 pipewire_dep = declare_dependency(link_with : libpipewire,

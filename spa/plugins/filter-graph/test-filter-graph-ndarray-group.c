@@ -223,7 +223,10 @@ int main(int argc, char **argv)
 	memcpy(&reset, &symbol, sizeof(reset));
 	symbol = dlsym(library, "test_group_snapshot");
 	memcpy(&snapshot, &symbol, sizeof(snapshot));
-	assert(reset && snapshot);
+	uint32_t (*interruptions)(void);
+	symbol = dlsym(library, "test_group_interruptions");
+	memcpy(&interruptions, &symbol, sizeof(interruptions));
+	assert(reset && snapshot && interruptions);
 
 	/* Opt-in, old library, atomic decline, acceptance and fatal prepare error. */
 	for (int mode = 0; mode < 6; mode++) {
@@ -384,6 +387,60 @@ int main(int argc, char **argv)
 	assert(nodes[3].outputs[0] == SPA_FGN_GROUP_OUTPUT_FEEDBACK);
 	test_feedback_input(graph);
 	spa_fgn_graph_free(graph);
+	/* A single conditional producer gates the complete suffix. A plugin
+	 * decline must leave the ordinary schedule intact. */
+	for (int mode = 0; mode < 4; mode++) {
+		struct buffer delay;
+		struct spa_buffer *ins[] = { &input.buffer, &delay.buffer };
+		struct spa_buffer *outs[] = { &output.buffer };
+		reset(mode == 1 ? -ENOTSUP : 0);
+		assert(snprintf(config, sizeof(config),
+			"{ execution-groups = true nodes = ["
+			" { name = a plugin = \"%s\" label = aggregate-f32 }"
+			" { name = b plugin = \"%s\" label = gated-add-f32 }"
+			"] links = [ { output = \"a:out\" input = \"b:in\" } ]"
+			" inputs = [ \"a:in\" \"b:feedback\" ] outputs = [ \"b:out\" ] }",
+			argv[1], argv[1]) > 0);
+		assert(spa_fgn_graph_new(config, &graph) == 0);
+		if (mode == 3)
+			assert(spa_fgn_graph_bind_private_feedback(graph, 1, 0) == 0);
+		else if (mode != 2)
+			assert(spa_fgn_graph_bind_feedback(graph, 1, 0) == 0);
+		assert(spa_fgn_graph_activate(graph) == 0);
+		nodes = snapshot(&count, &calls);
+		assert(calls == (mode == 2 ? 0 : 1));
+		if (calls) {
+			assert(count == 2 && nodes[1].inputs[0].node == 0);
+			assert(nodes[1].inputs[1].flags == SPA_FGN_GROUP_INPUT_FEEDBACK);
+			assert(nodes[1].outputs[0] == (SPA_FGN_GROUP_OUTPUT_FEEDBACK |
+					(mode == 3 ? 0 : SPA_FGN_GROUP_OUTPUT_VISIBLE)));
+		}
+		init_buffer(&input); init_buffer(&delay); init_buffer(&output);
+		input.values[0] = 7;
+		delay.values[0] = 2;
+		for (int i = 0; i < 4; i++) {
+			input.header.seq = i;
+			input.header.flags = i % 2 ? SPA_META_HEADER_FLAG_MARKER : 0;
+			assert(spa_fgn_graph_process(graph, ins, 2, outs, 1) >= 0);
+			if (i % 2)
+				assert(output.chunk.size == sizeof(output.values) &&
+						output.values[0] == 9 && output.header.seq == (uint64_t)i);
+			else
+				assert(output.chunk.size == 0);
+		}
+		if (mode != 2) {
+			assert(interruptions() == 0);
+			input.header.flags = SPA_META_HEADER_FLAG_CORRUPTED;
+			assert(spa_fgn_graph_process(graph, ins, 2, outs, 1) ==
+					SPA_FGN_PROCESS_RESULT_SAMPLE_REJECTED);
+			assert(interruptions() == 1 && output.chunk.size == 0);
+			input.header.flags = SPA_META_HEADER_FLAG_MARKER;
+			assert(spa_fgn_graph_process(graph, ins, 2, outs, 1) >= 0);
+			assert(interruptions() == 1 && output.values[0] == 9 &&
+					output.chunk.size == sizeof(output.values));
+		}
+		spa_fgn_graph_free(graph);
+	}
 	test_publication(library, argv[1], false);
 	test_publication(library, argv[1], true);
 	dlclose(library);

@@ -6,6 +6,19 @@
 #define SPA_FGN_TEST_GROUP
 #include "plugin_ndarray_example.c"
 
+static uint32_t interruptions;
+
+static void interrupt_readout(void *instance SPA_UNUSED)
+{
+	interruptions++;
+}
+
+SPA_EXPORT
+uint32_t test_group_interruptions(void)
+{
+	return interruptions;
+}
+
 static int group_result;
 static uint32_t group_calls, group_count;
 static struct spa_fgn_group_node group_nodes[8];
@@ -15,6 +28,10 @@ static uint32_t group_outputs[8][8];
 SPA_EXPORT
 void test_group_reset(int result)
 {
+	interruptions = 0;
+	aggregate_descriptor = conditional_descriptors[1];
+	aggregate_descriptor.struct_size = sizeof(aggregate_descriptor);
+	aggregate_descriptor.sample_rejected = interrupt_readout;
 	rejecting_descriptor = descriptor;
 	rejecting_descriptor.name = "reject-scale-f32";
 	rejecting_descriptor.process_flags = SPA_FGN_PROCESS_FLAG_SAMPLE_REJECTION;
@@ -37,7 +54,8 @@ static int prepare_members(const struct spa_fgn_group_node *nodes, uint32_t n)
 		return -E2BIG;
 	for (uint32_t i = 0; i < n; i++) {
 		if (nodes[i].descriptor != &descriptor && nodes[i].descriptor != &gated_descriptor &&
-		    nodes[i].descriptor != &rejecting_descriptor)
+		    nodes[i].descriptor != &rejecting_descriptor &&
+		    nodes[i].descriptor != &aggregate_descriptor)
 			return -ENOTSUP;
 		if (nodes[i].n_inputs > 8 || nodes[i].n_outputs > 8)
 			return -E2BIG;
@@ -108,5 +126,44 @@ int spa_fgn_prepare_group(const struct spa_fgn_group_node *nodes, uint32_t count
 	*execution = (struct spa_fgn_group_execution) {
 		.data = &published, .process = publish_pair, .destroy = destroy_pair,
 	};
+	return 0;
+}
+
+SPA_EXPORT
+int spa_fgn_prepare_progressive_group(const struct spa_fgn_group_node *nodes,
+		uint32_t count, struct spa_fgn_group_execution *execution)
+{
+	if (execution || !count || nodes[0].descriptor != &aggregate_descriptor)
+		return -EINVAL;
+	return prepare_members(nodes, count);
+}
+
+#include <spa/filter-graph/filter-graph-ndarray.h>
+
+/* CPU driver double. The second frame rejects before any device write. */
+static int device_submit(void *state, uint64_t stream,
+		const struct spa_fgn_device_port *inputs, uint32_t n_inputs,
+		const struct spa_fgn_device_port *outputs, uint32_t n_outputs,
+		struct spa_fgn_device_metadata *metadata, spa_fgn_device_copy_t copy)
+{
+	if (!state || n_inputs != 1 || n_outputs != 1 || metadata->n_inputs != 2 ||
+	    metadata->inputs[1].buffer || inputs[0].bytes != 16 || outputs[0].bytes != 16)
+		return -EINVAL;
+	struct spa_meta_header *h = spa_buffer_find_meta_data(metadata->inputs[0].buffer,
+			SPA_META_Header, sizeof(*h));
+	if (!h)
+		return -EINVAL;
+	if (h->seq == 2)
+		return SPA_FGN_SAMPLE_REJECTED;
+	return copy(stream, outputs[0].address, inputs[0].address, 16);
+}
+
+SPA_EXPORT
+int spa_fgn_prepare_device_v2(const struct spa_fgn_group_node *node, struct spa_fgn_device *device)
+{
+	if (node->descriptor != &rejecting_descriptor || node->n_inputs != 2 ||
+	    node->inputs[1].flags != SPA_FGN_GROUP_INPUT_PARAMETER)
+		return -ENOTSUP;
+	*device = (struct spa_fgn_device){ .state = node->instance, .submit = device_submit };
 	return 0;
 }

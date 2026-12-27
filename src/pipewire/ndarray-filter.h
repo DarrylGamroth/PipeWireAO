@@ -264,6 +264,22 @@ struct pw_ndarray_filter_config {
 
 /** Opaque owner of one main loop, PipeWire filter, and copied declaration. */
 struct pw_ndarray_filter;
+struct pw_rdma_pool;
+
+/** Direct synchronous endpoint. Only the device process callback receives
+ * borrowed CUDA addresses, encoded in the data fields. It must never use
+ * host accessors. Join all work to the supplied stream before returning. */
+typedef int (*pw_ndarray_device_process_t)(void *data, uint64_t stream,
+		const struct pw_ndarray_filter_buffer *inputs, uint32_t n_inputs,
+		struct pw_ndarray_filter_buffer *outputs, uint32_t n_outputs);
+int pw_ndarray_filter_new_device(const struct pw_ndarray_filter_config *config,
+		struct pw_rdma_pool *pool, pw_ndarray_device_process_t process,
+		struct pw_ndarray_filter **filter);
+
+/** Synchronous FD-only endpoint with pinned host staging. The peer must
+ * complete DMA before queueing. Keep pool alive until filter destruction. */
+int pw_ndarray_filter_new_staged(const struct pw_ndarray_filter_config *config,
+		struct pw_rdma_pool *pool, struct pw_ndarray_filter **filter);
 
 /** Construct an unconnected filter. Calls pw_init() once on success. */
 int pw_ndarray_filter_new(const struct pw_ndarray_filter_config *config,
