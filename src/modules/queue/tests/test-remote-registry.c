@@ -245,7 +245,7 @@ static void on_global(void *user_data, uint32_t id, uint32_t permissions,
 		return;
 	watch->id = id;
 	watch->node = pw_registry_bind(data->registry, id,
-			PW_TYPE_INTERFACE_Node, SPA_MIN(version, PW_VERSION_NODE), 0);
+			PW_TYPE_INTERFACE_Node, SPA_MIN(version, (uint32_t)PW_VERSION_NODE), 0);
 	CHECK(watch->node != NULL);
 	pw_node_add_listener(watch->node, &watch->listener, &node_events, watch);
 }

@@ -35,7 +35,7 @@ static void sparse_inputs(void)
 {
 	struct pw_rdma_pool *pool;
 	struct pw_rdma_stage *stage;
-	uint32_t sizes[] = { 8, 16, 4, 8, 16, 4 };
+	uint64_t sizes[] = { 8, 16, 4, 8, 16, 4 };
 	struct spa_chunk chunks[3] = { 0 };
 	struct spa_data planes[3] = { 0 };
 	struct spa_buffer buffers[3];
@@ -91,7 +91,7 @@ int main(int argc, char **argv)
 		.process_inputs = process_inputs, .process_outputs = process_outputs,
 	};
 	struct pw_rdma_pool *pool;
-	uint32_t sizes[] = { 16, 16, 16, 16 };
+	uint64_t sizes[] = { 16, 16, 16, 16 };
 	struct spa_meta_header headers[2] = { 0 };
 	struct spa_meta metas[2];
 	struct spa_chunk chunks[2] = { { .size = 16, .stride = 4 }, {0} };

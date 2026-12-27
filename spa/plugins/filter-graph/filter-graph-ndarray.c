@@ -3829,7 +3829,7 @@ int spa_fgn_graph_complete(struct spa_fgn_graph *graph, bool accept)
 }
 
 int spa_fgn_graph_prepare_device(struct spa_fgn_graph *graph, void *data,
-		int (*scratch)(void *, uint32_t, uint64_t *), spa_fgn_device_copy_t copy)
+		int (*scratch)(void *, uint64_t, uint64_t *), spa_fgn_device_copy_t copy)
 {
 	if (!graph || !copy || !scratch || graph->active || graph->device_copy ||
 	    graph->has_feedback || graph->execution_groups)
@@ -3902,7 +3902,7 @@ int spa_fgn_graph_prepare_device(struct spa_fgn_graph *graph, void *data,
 	return 0;
 }
 
-static struct spa_fgn_device_port device_port(struct spa_buffer *buffer, uint32_t bytes)
+static struct spa_fgn_device_port device_port(struct spa_buffer *buffer, uint64_t bytes)
 {
 	struct spa_data *data = buffer->datas;
 	return (struct spa_fgn_device_port) {

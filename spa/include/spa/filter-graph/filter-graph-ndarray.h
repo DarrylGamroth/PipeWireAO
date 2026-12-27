@@ -21,7 +21,7 @@ struct spa_fgn_graph;
 /** Device extension for fixed complete frames inheriting the first data input metadata.
  * No host callback or fallback is permitted after device preparation.
  * Callback addresses and stream are borrowed until the host waits. */
-typedef int (*spa_fgn_device_copy_t)(uint64_t, uint64_t, uint64_t, uint32_t);
+typedef int (*spa_fgn_device_copy_t)(uint64_t, uint64_t, uint64_t, uint64_t);
 struct spa_fgn_device_port {
 	uint64_t address, bytes;
 };
@@ -49,7 +49,7 @@ struct spa_fgn_device {
 typedef int (*spa_fgn_prepare_device_t)(const struct spa_fgn_group_node *,
 		struct spa_fgn_device *);
 int spa_fgn_graph_prepare_device(struct spa_fgn_graph *graph, void *data,
-		int (*scratch)(void *, uint32_t, uint64_t *), spa_fgn_device_copy_t copy);
+		int (*scratch)(void *, uint64_t, uint64_t *), spa_fgn_device_copy_t copy);
 int spa_fgn_graph_process_device(struct spa_fgn_graph *graph,
 		struct spa_buffer *const inputs[], uint32_t n_inputs,
 		struct spa_buffer *const outputs[], uint32_t n_outputs, uint64_t stream);

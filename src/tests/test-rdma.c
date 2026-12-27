@@ -11,10 +11,48 @@ extern CUstream test_last_stream;
 
 extern int test_flushes, test_syncs, test_failure, test_allocations;
 
+static void test_wide_loan(void)
+{
+	const uint64_t high = UINT64_C(1) << 32;
+	const uint64_t sizes[] = { high + 32, high + 64 };
+	struct pw_rdma_pool *pool;
+	struct spa_chunk chunks[2] = { { .offset = high + 4, .size = 8 }, {0} };
+	struct spa_data data[2];
+	struct spa_buffer buffers[2];
+	struct pw_rdma_port ports[2];
+
+	const uint64_t overflow[] = { UINT64_MAX, 8 };
+	assert(pw_rdma_pool_new(overflow, 2, &pool) == -EOVERFLOW && !pool);
+	assert(pw_rdma_pool_new(sizes, 2, &pool) == 0);
+	for (int i = 0; i < 2; i++) {
+		int fd = pw_rdma_pool_export(pool, i);
+		assert(fd >= 0 && lseek(fd, 0, SEEK_END) >= (off_t)sizes[i]);
+		data[i] = (struct spa_data){ .type = SPA_DATA_DmaBuf, .flags = SPA_DATA_FLAG_READWRITE,
+			.fd = fd, .maxsize = sizes[i], .chunk = &chunks[i] };
+		buffers[i] = (struct spa_buffer){ .n_datas = 1, .datas = &data[i] };
+		ports[i] = (struct pw_rdma_port){ .buffer = &buffers[i], .alignment = 4 };
+	}
+	ports[0].bytes = 8;
+	ports[1].bytes = high + 8;
+	data[0].mapoffset = UINT64_MAX - high - 3;
+	assert(pw_rdma_begin_stream(pool, ports, 1, 1, true) == -EINVAL);
+	data[0].mapoffset = 0;
+	assert(pw_rdma_begin_stream(pool, ports, 1, 1, true) == 0);
+	*(uint64_t *)(uintptr_t)(ports[1].address + high) = 83;
+	assert(pw_rdma_finish(pool, true) == 0 && chunks[1].size == high + 8);
+	uint64_t value;
+	assert(pread(data[1].fd, &value, sizeof(value), high) == sizeof(value) && value == 83);
+	close(data[0].fd);
+	close(data[1].fd);
+	assert(pw_rdma_pool_destroy(pool) == 0 && !test_allocations);
+}
+
 int main(void)
 {
+	test_wide_loan();
+	test_flushes = 0;
 	struct pw_rdma_pool *pool;
-	uint32_t sizes[] = { 64, 32, 16 };
+	uint64_t sizes[] = { 64, 32, 16 };
 	for (int i = 1; i <= 6; i++) {
 		if (i == 4) continue;
 		test_failure = i;

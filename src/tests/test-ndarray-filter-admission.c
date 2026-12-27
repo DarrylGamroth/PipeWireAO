@@ -630,7 +630,7 @@ static void test_sparse_device(bool fifo)
 	struct test_buffer input[2], output, gap;
 	struct test_queue second = { 0 };
 	struct pw_rdma_pool *pool;
-	uint32_t sizes[] = { 4, 4, 4, 4, 4, 4 };
+	uint64_t sizes[] = { 4, 4, 4, 4, 4, 4 };
 
 	init_fixture(&f, PW_NDARRAY_FILTER_FLAG_INDEPENDENT_INPUTS |
 			(fifo ? PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS : 0));
@@ -694,7 +694,7 @@ static void test_rdma(bool device)
 	struct test_fixture fixture;
 	struct test_buffer input, output;
 	struct pw_rdma_pool *pool;
-	uint32_t sizes[] = { 4, 4, 4, 4 };
+	uint64_t sizes[] = { 4, 4, 4, 4 };
 	float value = 2.5f, observed;
 
 	init_fixture(&fixture, device ? PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS : 0);

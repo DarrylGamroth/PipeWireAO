@@ -17,7 +17,7 @@ struct pw_rdma_pool;
  * is a device address valid only between successful begin and finish. */
 struct pw_rdma_port {
 	struct spa_buffer *buffer;
-	uint32_t bytes;
+	uint64_t bytes;
 	uint32_t alignment;
 	uint64_t address;
 	/** Borrowed nonblocking CUstream, identical for every port. Submit all
@@ -28,7 +28,7 @@ struct pw_rdma_port {
 /** Create device allocations in the current primary context. All calls are
  * serialized by one owner. Returns negative errno on failure, including
  * -ENOTSUP when built without GPUDirect. No allocation on the frame path. */
-int pw_rdma_pool_new(const uint32_t *capacities, uint32_t count, struct pw_rdma_pool **result);
+int pw_rdma_pool_new(const uint64_t *capacities, uint32_t count, struct pw_rdma_pool **result);
 
 /** Return an owned CLOEXEC duplicate for registration with the peer. */
 int pw_rdma_pool_export(struct pw_rdma_pool *pool, uint32_t index);
@@ -41,7 +41,7 @@ int pw_rdma_begin_stream(struct pw_rdma_pool *pool, struct pw_rdma_port *ports,
 
 /** Queue an exact device copy on a borrowed pool stream. The caller must
  * supply disjoint valid device ranges and keep both loans until finish. */
-int pw_rdma_device_copy(uint64_t stream, uint64_t dst, uint64_t src, uint32_t bytes);
+int pw_rdma_device_copy(uint64_t stream, uint64_t dst, uint64_t src, uint64_t bytes);
 
 /** Wait for local work before committing all output chunk sizes or discarding
  * the frame. On error quarantine all loans and stop the peer before teardown. */

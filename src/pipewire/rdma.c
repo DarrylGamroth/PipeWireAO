@@ -7,7 +7,7 @@
 
 #ifndef PW_HAVE_GPUDIRECT
 SPA_EXPORT
-int pw_rdma_pool_new(const uint32_t *sizes, uint32_t count, struct pw_rdma_pool **out)
+int pw_rdma_pool_new(const uint64_t *sizes, uint32_t count, struct pw_rdma_pool **out)
 {
 	if (out) *out = NULL;
 	return -ENOTSUP;
@@ -25,7 +25,7 @@ SPA_EXPORT
 int pw_rdma_stage_new(struct pw_rdma_pool *pool, uint32_t inputs, uint32_t outputs,
 		struct pw_rdma_stage **result) { return -ENOTSUP; }
 SPA_EXPORT
-int pw_rdma_stage_port(struct pw_rdma_stage *stage, uint32_t index, uint32_t bytes) { return -ENOTSUP; }
+int pw_rdma_stage_port(struct pw_rdma_stage *stage, uint32_t index, uint64_t bytes) { return -ENOTSUP; }
 SPA_EXPORT
 int pw_rdma_stage_begin(struct pw_rdma_stage *stage, struct pw_buffer **inputs,
 		struct pw_buffer **outputs) { return -ENOTSUP; }
@@ -47,9 +47,9 @@ void pw_rdma_stage_device(struct pw_rdma_stage *stage, bool sparse) {}
 SPA_EXPORT
 uint64_t pw_rdma_stage_stream(struct pw_rdma_stage *stage) { return 0; }
 SPA_EXPORT
-int pw_rdma_stage_scratch(void *stage, uint32_t bytes, uint64_t *address) { return -ENOTSUP; }
+int pw_rdma_stage_scratch(void *stage, uint64_t bytes, uint64_t *address) { return -ENOTSUP; }
 SPA_EXPORT
-int pw_rdma_device_copy(uint64_t stream, uint64_t dst, uint64_t src, uint32_t bytes)
+int pw_rdma_device_copy(uint64_t stream, uint64_t dst, uint64_t src, uint64_t bytes)
 { return -ENOTSUP; }
 #else
 #include <cuda.h>
@@ -65,12 +65,12 @@ struct allocation {
 	struct pw_buffer *output;
 	int exported;
 	CUdeviceptr base, address;
-	uint32_t capacity;
+	uint64_t capacity;
 	dev_t dev;
 	ino_t ino;
 	int fd;
 	struct spa_chunk *chunk;
-	uint32_t size;
+	uint64_t size;
 };
 
 struct scratch {
@@ -98,10 +98,15 @@ static bool current(struct pw_rdma_pool *pool)
 static int allocate(CUstream stream, struct allocation *s, size_t bytes, size_t page)
 {
 	struct stat st;
-	size_t length = (bytes + page - 1) / page * page;
+	/* Both the rounded export and the alignment slack must fit. */
+	if (bytes > SIZE_MAX - (page - 1))
+		return -EOVERFLOW;
+	size_t length = (bytes + (page - 1)) / page * page;
+	if (length > INT64_MAX || length > SIZE_MAX - (page - 1))
+		return -EOVERFLOW;
 	unsigned int sync = 1;
 
-	if (cuMemAlloc(&s->base, length + page - 1) != CUDA_SUCCESS)
+	if (cuMemAlloc(&s->base, length + (page - 1)) != CUDA_SUCCESS)
 		return -ENOMEM;
 	s->address = s->base + (page - s->base % page) % page;
 	s->capacity = bytes;
@@ -146,7 +151,7 @@ static int release_slots(struct pw_rdma_pool *pool)
 }
 
 SPA_EXPORT
-int pw_rdma_pool_new(const uint32_t *sizes, uint32_t count, struct pw_rdma_pool **out)
+int pw_rdma_pool_new(const uint64_t *sizes, uint32_t count, struct pw_rdma_pool **out)
 {
 	long page = sysconf(_SC_PAGESIZE);
 	struct pw_rdma_pool *pool;
@@ -162,6 +167,8 @@ int pw_rdma_pool_new(const uint32_t *sizes, uint32_t count, struct pw_rdma_pool 
 	for (uint32_t i = 0; i < count; i++)
 		if (!sizes[i])
 			return -EINVAL;
+		else if (sizes[i] > SIZE_MAX || sizes[i] > INT64_MAX)
+			return -EOVERFLOW;
 	if (cuCtxGetCurrent(&context) != CUDA_SUCCESS || !context ||
 	    cuCtxGetDevice(&device) != CUDA_SUCCESS)
 		return -ENODEV;
@@ -252,9 +259,11 @@ static int resolve(struct pw_rdma_pool *pool, struct pw_rdma_port *port, bool wr
 		struct allocation *s = &pool->slots[i];
 		if (s->dev != st.st_dev || s->ino != st.st_ino)
 			continue;
-		uint64_t offset = (uint64_t)d->mapoffset + c->offset;
+		if (d->mapoffset > s->capacity || c->offset > s->capacity - d->mapoffset)
+			return -EINVAL;
+		uint64_t offset = d->mapoffset + c->offset;
 		if ((pool->attached && i % pool->attached != index) ||
-		    s->chunk || offset + port->bytes > s->capacity ||
+		    s->chunk || port->bytes > s->capacity - offset ||
 		    (s->address + offset) % port->alignment)
 			return -EINVAL;
 		struct pollfd p = { .fd = d->fd, .events = write ? POLLOUT : POLLIN };
@@ -436,7 +445,7 @@ int pw_rdma_stage_new(struct pw_rdma_pool *pool, uint32_t inputs, uint32_t outpu
 }
 
 SPA_EXPORT
-int pw_rdma_stage_port(struct pw_rdma_stage *stage, uint32_t index, uint32_t bytes)
+int pw_rdma_stage_port(struct pw_rdma_stage *stage, uint32_t index, uint64_t bytes)
 {
 	if (!stage || index >= stage->count || !bytes)
 		return -EINVAL;
@@ -516,10 +525,12 @@ uint64_t pw_rdma_stage_stream(struct pw_rdma_stage *stage)
 }
 
 SPA_EXPORT
-int pw_rdma_stage_scratch(void *data, uint32_t bytes, uint64_t *address)
+int pw_rdma_stage_scratch(void *data, uint64_t bytes, uint64_t *address)
 {
 	struct pw_rdma_stage *stage = data;
 	struct pw_rdma_pool *pool = stage->pool;
+	if (bytes > SIZE_MAX)
+		return -EOVERFLOW;
 	if (!stage->device || !current(pool) || !bytes)
 		return -EINVAL;
 	struct scratch *s = calloc(1, sizeof(*s));
@@ -534,8 +545,10 @@ int pw_rdma_stage_scratch(void *data, uint32_t bytes, uint64_t *address)
 }
 
 SPA_EXPORT
-int pw_rdma_device_copy(uint64_t stream, uint64_t dst, uint64_t src, uint32_t bytes)
+int pw_rdma_device_copy(uint64_t stream, uint64_t dst, uint64_t src, uint64_t bytes)
 {
+	if (bytes > SIZE_MAX || bytes > UINT64_MAX - dst || bytes > UINT64_MAX - src)
+		return -EOVERFLOW;
 	if (!stream || !dst || !src || !bytes)
 		return -EINVAL;
 	return cuMemcpyDtoDAsync(dst, src, bytes, (CUstream)(uintptr_t)stream) == CUDA_SUCCESS ?
