@@ -34,8 +34,7 @@ static int alloc_buffers(struct pw_mempool *pool,
 			 uint32_t n_metas,
 			 struct spa_meta *metas,
 			 uint32_t n_datas,
-			 uint32_t *data_sizes,
-			 int32_t *data_strides,
+			 uint64_t *data_sizes,
 			 uint32_t *data_aligns,
 			 uint32_t *data_types,
 			 enum spa_buffer_page_size_hint page_size_hint,
@@ -48,6 +47,8 @@ static int alloc_buffers(struct pw_mempool *pool,
 	struct spa_data *datas;
 	struct pw_memblock *m;
 	struct spa_buffer_alloc_info info = { 0, };
+	size_t skel_alloc;
+	int res;
 
 	datas = alloca(sizeof(struct spa_data) * n_datas);
 
@@ -72,13 +73,11 @@ static int alloc_buffers(struct pw_mempool *pool,
 	if (!SPA_FLAG_IS_SET(flags, PW_BUFFERS_FLAG_SHARED))
 		SPA_FLAG_SET(info.flags, SPA_BUFFER_ALLOC_FLAG_INLINE_ALL);
 
-        spa_buffer_alloc_fill_info(&info, n_metas, metas, n_datas, datas, data_aligns);
-
-	/* allocate the skeleton, depending on SHARED flag, meta/chunk/data is included */
-	size_t skel_alloc;
-	if (spa_overflow_mul((size_t)n_buffers, sizeof(struct spa_buffer *) + info.skel_size, &skel_alloc) ||
-	    spa_overflow_add(skel_alloc, (size_t)info.max_align, &skel_alloc))
-		return -ENOMEM;
+	res = spa_buffer_alloc_fill_info(&info, n_metas, metas, n_datas, datas, data_aligns);
+	if (res < 0)
+		return res;
+	if ((res = spa_buffer_alloc_skeleton_size(&info, n_buffers, &skel_alloc)) < 0)
+		return res;
 
 	buffers = calloc(1, skel_alloc);
 	if (buffers == NULL)
@@ -92,9 +91,9 @@ static int alloc_buffers(struct pw_mempool *pool,
 		size_t mem_alloc;
 		enum pw_memblock_flags memblock_flags = PW_MEMBLOCK_FLAG_READWRITE |
 				PW_MEMBLOCK_FLAG_SEAL | PW_MEMBLOCK_FLAG_MAP;
-		if (spa_overflow_mul((size_t)n_buffers, (size_t)info.mem_size, &mem_alloc)) {
+		if (spa_overflow_mul(n_buffers, info.mem_size, &mem_alloc) || mem_alloc > PTRDIFF_MAX) {
 			free(buffers);
-			return -ENOMEM;
+			return -EOVERFLOW;
 		}
 
 		switch (page_size_hint) {
@@ -138,7 +137,13 @@ static int alloc_buffers(struct pw_mempool *pool,
 	pw_log_debug("%p: layout buffers skel:%p data:%p n_buffers:%d buffers:%p",
 			allocation, skel, data, n_buffers, buffers);
 
-	spa_buffer_alloc_layout_array(&info, n_buffers, buffers, skel, data);
+	res = spa_buffer_alloc_layout_array(&info, n_buffers, buffers, skel, data);
+	if (res < 0) {
+		if (m)
+			pw_memblock_unref(m);
+		free(buffers);
+		return res;
+	}
 
 	if (SPA_FLAG_IS_SET(flags, PW_BUFFERS_FLAG_SHARED) &&
 	    !SPA_FLAG_IS_SET(flags, PW_BUFFERS_FLAG_NO_MEM)) {
@@ -168,6 +173,48 @@ static bool is_custom_meta(const struct spa_pod *param)
 	return param != NULL && spa_pod_parse_object(param, SPA_TYPE_OBJECT_ParamMeta,
 			NULL, SPA_PARAM_META_type, SPA_POD_Id(&type)) >= 0 &&
 		type >= SPA_META_START_custom;
+}
+
+/* Optional Pod parsing treats the wrong type as missing. Validate every
+ * byte property before fixation so invalid proposals cannot use defaults. */
+static bool valid_buffer_bytes(const struct spa_pod *param)
+{
+	const struct spa_pod_prop *prop;
+	bool size_seen = false, stride_seen = false;
+
+	if (!spa_pod_is_object_type(param, SPA_TYPE_OBJECT_ParamBuffers))
+		return false;
+	SPA_POD_OBJECT_FOREACH((const struct spa_pod_object *)param, prop) {
+		const struct spa_pod *v;
+		uint32_t count, choice, i;
+		bool *seen;
+
+		if (prop->key == SPA_PARAM_BUFFERS_size)
+			seen = &size_seen;
+		else if (prop->key == SPA_PARAM_BUFFERS_stride)
+			seen = &stride_seen;
+		else
+			continue;
+		if (*seen)
+			return false;
+		*seen = true;
+		v = spa_pod_get_values(&prop->value, &count, &choice);
+		if (v == NULL || v->type != SPA_TYPE_Long || v->size != sizeof(int64_t) ||
+		    count == 0 || (choice == SPA_CHOICE_Range && count != 3) ||
+		    (choice == SPA_CHOICE_Step && count != 4) ||
+		    (choice != SPA_CHOICE_None && choice != SPA_CHOICE_Enum &&
+		     choice != SPA_CHOICE_Range && choice != SPA_CHOICE_Step))
+			return false;
+		const int64_t *values = SPA_POD_BODY_CONST(v);
+		if (prop->key == SPA_PARAM_BUFFERS_size)
+			for (i = 0; i < count; i++)
+				if (values[i] < 0)
+					return false;
+		if ((choice == SPA_CHOICE_Range || choice == SPA_CHOICE_Step) &&
+		    (values[1] > values[2] || (choice == SPA_CHOICE_Step && values[3] <= 0)))
+			return false;
+	}
+	return true;
 }
 
 static int
@@ -201,6 +248,8 @@ param_filter(struct pw_buffers *this,
 				break;
 		}
 
+		if (id == SPA_PARAM_Buffers && iparam && !valid_buffer_bytes(iparam))
+			return -EINVAL;
 		/* Required is a local admission obligation, not a value intersection. */
 		if (id == SPA_PARAM_Meta && iparam != NULL) {
 			struct spa_pod_prop *required = (struct spa_pod_prop *)spa_pod_find_prop(iparam, NULL, SPA_PARAM_META_required);
@@ -225,6 +274,8 @@ param_filter(struct pw_buffers *this,
 			if (out_res < 1)
 				break;
 
+			if (id == SPA_PARAM_Buffers && !valid_buffer_bytes(oparam))
+				return -EINVAL;
 			/* Custom records need explicit support on both peers. A missing Meta
 			 * parameter remains permissive for established metadata types. */
 			if (id == SPA_PARAM_Meta && in_res == -ENOENT && is_custom_meta(oparam)) {
@@ -319,9 +370,9 @@ int pw_buffers_negotiate(struct pw_context *context, uint32_t flags,
 	uint32_t i, j, offset, n_params, n_metas;
 	struct spa_meta *metas;
 	uint32_t min_buffers, max_buffers, blocks, page_size_hint;
-	size_t minsize, stride, align;
-	uint32_t *data_sizes;
-	int32_t *data_strides;
+	int64_t minsize, stride;
+	uint32_t align;
+	uint64_t *data_sizes;
 	uint32_t *data_aligns;
 	uint32_t types, *data_types;
 	bool missing_required_meta = false;
@@ -422,8 +473,8 @@ int pw_buffers_negotiate(struct pw_context *context, uint32_t flags,
 	page_size_hint = SPA_BUFFER_PAGE_SIZE_NORMAL;
 
 	for (i = 0; i < n_params; i++) {
-		uint32_t qmax_buffers = max_buffers,
-		    qminsize = minsize, qstride = stride, qalign = align;
+		uint32_t qmax_buffers = max_buffers, qalign = align;
+		int64_t qminsize = minsize, qstride = stride;
 		uint32_t qtypes = types, qblocks = blocks, qmetas = 0;
 		uint32_t qpage_size_hint = page_size_hint;
 
@@ -434,15 +485,14 @@ int pw_buffers_negotiate(struct pw_context *context, uint32_t flags,
 				SPA_TYPE_OBJECT_ParamBuffers, NULL,
 				SPA_PARAM_BUFFERS_buffers,  SPA_POD_OPT_Int(&qmax_buffers),
 				SPA_PARAM_BUFFERS_blocks,   SPA_POD_OPT_Int(&qblocks),
-				SPA_PARAM_BUFFERS_size,     SPA_POD_OPT_Int(&qminsize),
-				SPA_PARAM_BUFFERS_stride,   SPA_POD_OPT_Int(&qstride),
+				SPA_PARAM_BUFFERS_size,     SPA_POD_OPT_Long(&qminsize),
+				SPA_PARAM_BUFFERS_stride,   SPA_POD_OPT_Long(&qstride),
 				SPA_PARAM_BUFFERS_align,    SPA_POD_OPT_Int(&qalign),
 				SPA_PARAM_BUFFERS_dataType, SPA_POD_OPT_Int(&qtypes),
 				SPA_PARAM_BUFFERS_metaType, SPA_POD_OPT_Int(&qmetas),
-				SPA_PARAM_BUFFERS_pageSizeHint, SPA_POD_OPT_Id(&qpage_size_hint)) < 0) {
-			pw_log_warn("%p: invalid Buffers param", result);
-			continue;
-		}
+				SPA_PARAM_BUFFERS_pageSizeHint, SPA_POD_OPT_Id(&qpage_size_hint)) < 0 ||
+		    qminsize < 0)
+			return -EINVAL;
 		for (j = 0; qmetas != 0 && j < n_metas; j++)
 			if (metas[j].type < 32)
 				SPA_FLAG_CLEAR(qmetas, 1u << metas[j].type);
@@ -460,13 +510,13 @@ int pw_buffers_negotiate(struct pw_context *context, uint32_t flags,
 		    qmax_buffers == 0 ? max_buffers : SPA_MIN(qmax_buffers,
 						      max_buffers);
 		blocks = SPA_CLAMP(qblocks, blocks, MAX_BLOCKS);
-		minsize = SPA_MAX(minsize, qminsize);
-		stride = SPA_MAX(stride, qstride);
+		minsize = qminsize;
+		stride = qstride;
 		align = SPA_MAX(align, qalign);
 		types = qtypes;
 		page_size_hint = qpage_size_hint;
 
-		pw_log_debug("%p: %d %d %d %d %d %d -> %d %zd %zd %d %zd %d", result,
+		pw_log_debug("%p: %u %"PRId64" %"PRId64" %u %u %u -> %u %"PRId64" %"PRId64" %u %u %u", result,
 				qblocks, qminsize, qstride, qmax_buffers, qalign, qtypes,
 				blocks, minsize, stride, max_buffers, align, types);
 		break;
@@ -513,14 +563,12 @@ int pw_buffers_negotiate(struct pw_context *context, uint32_t flags,
 			return -ENOTSUP;
 	}
 
-	data_sizes = alloca(sizeof(uint32_t) * blocks);
-	data_strides = alloca(sizeof(int32_t) * blocks);
+	data_sizes = alloca(sizeof(*data_sizes) * blocks);
 	data_aligns = alloca(sizeof(uint32_t) * blocks);
 	data_types = alloca(sizeof(uint32_t) * blocks);
 
 	for (i = 0; i < blocks; i++) {
-		data_sizes[i] = minsize;
-		data_strides[i] = stride;
+		data_sizes[i] = (uint64_t)minsize;
 		data_aligns[i] = align;
 		data_types[i] = types;
 	}
@@ -530,7 +578,7 @@ int pw_buffers_negotiate(struct pw_context *context, uint32_t flags,
 				 n_metas,
 				 metas,
 				 blocks,
-				 data_sizes, data_strides,
+				 data_sizes,
 				 data_aligns, data_types,
 				 page_size_hint,
 				 flags,

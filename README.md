@@ -9,7 +9,7 @@ plus an optional busy-spin data-loop policy for polling nonblocking
 graph drivers without an `eventfd` syscall on each cycle.
 
 PipeWireAO is designed to coexist with a system PipeWire installation. It uses
-the `libpipewire-ao-0.3` and `libspa-ao-0.2` library and pkg-config identities,
+the `libpipewire-ao-5.0` and `libspa-ao-5.0` library and pkg-config identities,
 the `pipewire-ao` daemon, `pipewire-ao-0` default socket, `pwao-*` tools, and
 separate header, module, SPA plugin, configuration, and service paths. It
 retains the `pw_` C symbol namespace for source compatibility. Desktop audio
@@ -19,7 +19,7 @@ upstream compatibility layers keep their upstream-specific environment
 controls.
 
 Install coexistence assumes that system PipeWire and PipeWireAO run in
-separate processes. Do not load `libpipewire-0.3` and `libpipewire-ao-0.3`, or
+separate processes. Do not load `libpipewire-0.3` and `libpipewire-ao-5.0`, or
 plugins linked to each of them, into the same process: both libraries export
 the `pw_` symbol namespace, so the dynamic linker can bind a call to the wrong
 implementation according to load order. Use the separate daemon sockets for
@@ -30,6 +30,10 @@ single-input discard sink. The queue supports copying a complete buffer or
 leasing its storage until its consumer returns it. The discard sink exposes
 buffer and byte counts and a digest of CPU-addressable payload data.
 See the [queue contract](docs/queue.md) and [discard sink](docs/discard.md).
+
+The [64-bit buffer ABI audit](docs/review/buffer-abi-64.md) records the 4.0.13
+limits, the new SPA layout, sparse transfers above 4 GiB and the remaining
+work across the AO stack.
 
 ## Upstream foundation
 

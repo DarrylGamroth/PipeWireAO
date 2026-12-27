@@ -200,9 +200,9 @@ static int impl_port_enum_params(void *object, int seq,
 			SPA_TYPE_OBJECT_ParamBuffers, id,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(1, 1, 32),
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Int(
-							BUFFER_SAMPLES * sizeof(float), 32, INT32_MAX),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(sizeof(float)));
+			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Long(
+							(int64_t)BUFFER_SAMPLES * (int64_t)sizeof(float), INT64_C(32), (int64_t)INT32_MAX),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Long((int64_t)(sizeof(float))));
 		break;
 
 	case SPA_PARAM_Meta:
@@ -333,7 +333,7 @@ static int impl_port_use_buffers(void *object,
 		}
 		b->id = i;
 		b->buffer = buffers[i];
-		pw_log_debug("got buffer %d size %d", i, datas[0].maxsize);
+		pw_log_debug("got buffer %d size %"PRIu64, i, datas[0].maxsize);
 		spa_list_append(&d->empty, &b->link);
 	}
 	d->n_buffers = n_buffers;

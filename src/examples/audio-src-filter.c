@@ -85,7 +85,7 @@ static void on_process(void *userdata, struct spa_io_position *position)
 
 	fill_f32(data->out_stream, p, n_frames);
 
-	pw_log_debug("%d %d %d %"PRIu64, stride, n_frames, buf->datas[0].maxsize, b->requested);
+	pw_log_debug("%d %d %"PRIu64" %"PRIu64, stride, n_frames, buf->datas[0].maxsize, b->requested);
 
 	buf->datas[0].chunk->offset = 0;
 	buf->datas[0].chunk->stride = stride;

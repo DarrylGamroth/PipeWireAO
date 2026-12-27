@@ -55,7 +55,7 @@ struct instance {
 	uint32_t shape[SPA_NDARRAY_MAX_DIMENSIONS];
 	char schema[256];
 	struct spa_fgn_format format;
-	uint32_t n_values;
+	size_t n_values;
 	_Atomic uint64_t requested_state;
 	_Atomic uint64_t active_state;
 	struct parameter_slot parameter_slots[2];
@@ -158,7 +158,8 @@ static int instantiate(const struct spa_fgn_descriptor *descriptor SPA_UNUSED,
 	char key[256];
 	const char *token;
 	size_t n_values = 1;
-	uint32_t i, slot;
+	size_t i;
+	uint32_t slot;
 	int len, res;
 
 	if (result == NULL || config == NULL || executor == NULL ||
@@ -198,17 +199,17 @@ static int instantiate(const struct spa_fgn_descriptor *descriptor SPA_UNUSED,
 		instance->shape[0] = 4;
 	}
 	for (i = 0; i < instance->format.n_dimensions; i++) {
-		if (n_values > UINT32_MAX / instance->shape[i]) {
+		if (n_values > PTRDIFF_MAX / instance->shape[i]) {
 			res = -EOVERFLOW;
 			goto error;
 		}
 		n_values *= instance->shape[i];
 	}
-	if (n_values > UINT32_MAX / sizeof(float)) {
+	if (n_values > PTRDIFF_MAX / sizeof(float)) {
 		res = -EOVERFLOW;
 		goto error;
 	}
-	instance->n_values = (uint32_t)n_values;
+	instance->n_values = n_values;
 	for (slot = 0; slot < SPA_N_ELEMENTS(instance->parameter_slots); slot++) {
 		if ((instance->parameter_slots[slot].values =
 				calloc(n_values, sizeof(float))) == NULL) {
@@ -426,7 +427,7 @@ static int prepare_props(void *data, const struct spa_fgn_property *properties,
 	struct instance *instance = data;
 	struct prepared_props *prepared;
 	uint64_t requested, active;
-	uint32_t i;
+	size_t i;
 	bool expected = false;
 	bool gain_seen = false;
 
@@ -586,7 +587,7 @@ static int process(void *data, const struct spa_fgn_buffer *inputs,
 	uint64_t state;
 	float gain;
 	uint32_t parameter_slot, requested_parameter_slot;
-	uint32_t i;
+	size_t i;
 	bool state_changed, parameter_changed;
 
 	if (instance == NULL || inputs == NULL || outputs == NULL ||
@@ -830,7 +831,7 @@ static int gated_process(void *data, const struct spa_fgn_buffer *inputs,
 	struct spa_data *output;
 	const float *a, *b;
 	float *sum;
-	uint32_t i;
+	size_t i;
 
 	if (data == NULL || inputs == NULL || outputs == NULL || n_inputs != 2 ||
 	    n_outputs != 1 || inputs[0].buffer == NULL ||
@@ -1034,8 +1035,8 @@ static int dense_instantiate(const struct spa_fgn_descriptor *descriptor SPA_UNU
 			return -EINVAL;
 		}
 	}
-	if (rows > UINT32_MAX / columns ||
-	    (elements = (size_t)rows * columns) > UINT32_MAX / sizeof(float))
+	if (rows > PTRDIFF_MAX / columns ||
+	    (elements = (size_t)rows * columns) > PTRDIFF_MAX / sizeof(float))
 		return -EOVERFLOW;
 	if ((instance = calloc(1, sizeof(*instance))) == NULL)
 		return -ENOMEM;
@@ -1146,7 +1147,7 @@ static struct spa_fgn_descriptor rejecting_descriptor;
 
 static const struct spa_fgn_descriptor *find_descriptor(const char *name)
 {
-	uint32_t i;
+	size_t i;
 
 	if (name == NULL)
 		return NULL;

@@ -150,8 +150,8 @@ int main(int argc, char *argv[])
 		SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
 		SPA_PARAM_BUFFERS_buffers,  SPA_POD_CHOICE_RANGE_Int(1, 1, 16),
 		SPA_PARAM_BUFFERS_blocks,   SPA_POD_Int(1),
-		SPA_PARAM_BUFFERS_size,     SPA_POD_Int(sizeof(float) * data.quantum_limit),
-		SPA_PARAM_BUFFERS_stride,   SPA_POD_Int(sizeof(float)),
+		SPA_PARAM_BUFFERS_size,     SPA_POD_Long((int64_t)sizeof(float) * data.quantum_limit),
+		SPA_PARAM_BUFFERS_stride,   SPA_POD_Long((int64_t)(sizeof(float))),
 		SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1<<SPA_DATA_MemFd));
 
 

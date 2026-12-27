@@ -424,8 +424,8 @@ impl_node_port_enum_params(void *object, int seq,
 			SPA_TYPE_OBJECT_ParamBuffers, id,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(2, 1, 32),
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_Int(128),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(1));
+			SPA_PARAM_BUFFERS_size,    SPA_POD_Long(INT64_C(128)),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Long(INT64_C(1)));
 		break;
 	case SPA_PARAM_Meta:
 		switch (result.index) {

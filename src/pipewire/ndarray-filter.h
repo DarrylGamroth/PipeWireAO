@@ -26,7 +26,7 @@ extern "C" {
 
 /** \{ */
 
-#define PW_VERSION_NDARRAY_FILTER_EVENTS 5u
+#define PW_VERSION_NDARRAY_FILTER_EVENTS 6u
 #define PW_VERSION_NDARRAY_FILTER_CONFIG 0u
 #define PW_NDARRAY_FILTER_MAX_PORTS 1024u
 #define PW_NDARRAY_FILTER_NAME_MAX 255u
@@ -152,8 +152,8 @@ struct pw_ndarray_filter_buffer {
 	uint32_t struct_size;
 	uint32_t flags;
 	void *data;
-	uint32_t size;
-	uint32_t capacity;
+	uint64_t size;
+	uint64_t capacity;
 	uint32_t n_metas;
 	uint32_t reserved;
 	struct spa_meta *metas;

@@ -75,7 +75,7 @@ int main(int argc, char *argv[])
 			"node.param.Props", "{ live = false }",
                         NULL);
 	data.source = pw_core_create_object(data.core,
-			"spa-node-factory",
+			PW_SPA_NODE_FACTORY,
 			PW_TYPE_INTERFACE_Node,
 			PW_VERSION_NODE,
 			&props->dict, 0);
@@ -89,7 +89,7 @@ int main(int argc, char *argv[])
 			"priority.driver", "1000",
                         NULL);
 	data.sink = pw_core_create_object(data.core,
-			"spa-node-factory",
+			PW_SPA_NODE_FACTORY,
 			PW_TYPE_INTERFACE_Node,
 			PW_VERSION_NODE,
 			&props->dict, 0);
@@ -111,7 +111,7 @@ int main(int argc, char *argv[])
                         PW_KEY_LINK_INPUT_NODE, "%d", pw_proxy_get_bound_id(data.sink));
 
 	data.link = pw_core_create_object(data.core,
-			"link-factory",
+			PW_LINK_FACTORY,
 			PW_TYPE_INTERFACE_Link,
 			PW_VERSION_LINK,
 			&props->dict, 0);

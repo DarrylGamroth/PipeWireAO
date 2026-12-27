@@ -52,7 +52,7 @@ struct impl {
 	struct spa_meta_profile metadata;
 	size_t payload_size;
 	size_t storage_stride;
-	int32_t stride;
+	int64_t stride;
 
 	uint32_t n_inputs;
 	void *inputs[MAX_INPUTS];
@@ -106,10 +106,10 @@ static int parse_format(struct impl *impl, const struct pw_properties *props)
 		return -EINVAL;
 	if ((res = spa_ndarray_info_get_size(format, &impl->payload_size)) < 0)
 		return res;
-	if (impl->payload_size > INT32_MAX)
+	if (impl->payload_size > MAX_QUEUE_BYTES)
 		return -E2BIG;
 	axis = format->layout == SPA_NDARRAY_LAYOUT_ROW_MAJOR ? format->n_dimensions - 1 : 0;
-	impl->stride = format->shape[axis] * spa_element_type_size(format->element_type);
+	impl->stride = (int64_t)format->shape[axis] * spa_element_type_size(format->element_type);
 	return 0;
 }
 
@@ -364,8 +364,8 @@ static void *add_port(struct impl *impl, enum pw_direction direction,
 			SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 64),
 			SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size, SPA_POD_Int(impl->payload_size),
-			SPA_PARAM_BUFFERS_stride, SPA_POD_Int(impl->stride),
+			SPA_PARAM_BUFFERS_size, SPA_POD_Long((int64_t)impl->payload_size),
+			SPA_PARAM_BUFFERS_stride, SPA_POD_Long((int64_t)impl->stride),
 			SPA_PARAM_BUFFERS_metaType, SPA_POD_Int(1u << SPA_META_Header),
 			SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(
 				(1u << SPA_DATA_MemPtr) | (1u << SPA_DATA_MemFd)));

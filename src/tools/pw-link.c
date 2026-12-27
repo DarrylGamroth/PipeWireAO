@@ -499,7 +499,7 @@ static int create_link_target(struct data *data)
 		return -ENOMEM;
 
 	tl->proxy = pw_core_create_object(data->core,
-			"link-factory", PW_TYPE_INTERFACE_Link,
+			PW_LINK_FACTORY, PW_TYPE_INTERFACE_Link,
 			PW_VERSION_LINK, &data->props->dict, 0);
 	if (tl->proxy == NULL) {
 		free(tl);

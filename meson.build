@@ -1,5 +1,5 @@
 project('pipewire-ao', ['c' ],
-  version : '4.0.13',
+  version : '5.0.0',
   license : [ 'MIT', 'LGPL-2.1-or-later', 'GPL-2.0-only' ],
   meson_version : '>= 0.61.1',
   default_options : [ 'warning_level=3',
@@ -21,9 +21,9 @@ else
   pipewire_version_nano = 0
 endif
 
-spaversion = '0.2'
-apiversion = '0.3'
-soversion = 0
+spaversion = '5.0'
+apiversion = '5.0'
+soversion = 5
 libversion_minor = pipewire_version_major.to_int() * 1000 + pipewire_version_minor.to_int() * 100 + pipewire_version_micro.to_int()
 libversion = '@0@.@1@.0'.format(soversion, libversion_minor)
 
@@ -33,7 +33,7 @@ jack_version_major = 3
 jack_version_minor = libversion_minor
 # libjack[server] version has 0 for major (for compatibility with other implementations),
 # 3 for minor, and "1000*major + 100*minor + micro" as micro version (the minor libpipewire soversion number)
-libjackversion = '@0@.@1@.@2@'.format(soversion, jack_version_major, jack_version_minor)
+libjackversion = '@0@.@1@.@2@'.format(0, jack_version_major, jack_version_minor)
 # jack[server] version has 3 for major
 # and pipewire's "1000*major + 100*minor + micro" as minor version
 jackversion = '@0@.@1@.@2@'.format(jack_version_major, jack_version_minor, 0)

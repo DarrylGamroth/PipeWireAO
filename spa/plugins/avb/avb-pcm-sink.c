@@ -420,11 +420,11 @@ impl_node_port_enum_params(void *object, int seq,
 			SPA_TYPE_OBJECT_ParamBuffers, id,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(2, 1, MAX_BUFFERS),
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(this->blocks),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Int(
-							this->quantum_limit * this->stride,
-							16 * this->stride,
-							INT32_MAX),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(this->stride));
+			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Long(
+							(int64_t)this->quantum_limit * this->stride,
+							(int64_t)16 * this->stride,
+							(int64_t)INT32_MAX),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Long((int64_t)this->stride));
 		break;
 
 	case SPA_PARAM_Meta:

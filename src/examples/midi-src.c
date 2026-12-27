@@ -97,7 +97,7 @@ static void on_process(void *userdata, struct spa_io_position *position)
 	 * MIDI buffers contain a SPA POD with a sequence of
 	 * control messages and their raw MIDI data.
 	 */
-	spa_pod_builder_init(&builder, d->data, d->maxsize);
+	spa_pod_builder_init(&builder, d->data, SPA_MIN(d->maxsize, UINT32_MAX));
 	spa_pod_builder_push_sequence(&builder, &frame, 0);
 
 	while (sample_offset < position->clock.duration) {
@@ -137,7 +137,7 @@ static void on_process(void *userdata, struct spa_io_position *position)
         spa_pod_builder_pop(&builder, &frame);
         d->chunk->size = builder.state.offset;
 
-	pw_log_trace("produced %u/%u bytes", d->chunk->size, d->maxsize);
+	pw_log_trace("produced %"PRIu64"/%"PRIu64" bytes", d->chunk->size, d->maxsize);
 
 	pw_filter_queue_buffer(port, buf);
 }
@@ -238,9 +238,9 @@ int main(int argc, char *argv[])
 			/* MIDI buffers always have 1 data block */
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(1),
 			/* Buffer size: request default 4096 bytes, min 4096, no maximum */
-			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Int(4096, 4096, INT32_MAX),
+			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Long(INT64_C(4096), INT64_C(4096), (int64_t)INT32_MAX),
 			/* MIDI buffers have stride 1 */
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(1));
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Long(INT64_C(1)));
 
 	pw_filter_update_params(data.filter, data.port,
 			(const struct spa_pod **)params, n_params);

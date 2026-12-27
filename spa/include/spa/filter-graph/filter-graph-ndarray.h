@@ -75,7 +75,7 @@ struct spa_fgn_graph_port_info {
 	uint32_t port_ordinal;
 	const struct spa_fgn_port_info *info;
 	const struct spa_fgn_format *format;
-	uint32_t payload_bytes;
+	uint64_t payload_bytes;
 	/** Direction-local external graph port, or SPA_ID_INVALID. */
 	uint32_t external_index;
 	/** Source execution index for a linked input, or SPA_ID_INVALID. */
@@ -85,9 +85,9 @@ struct spa_fgn_graph_port_info {
 	/** Number of linked inputs consuming this output; zero for an input. */
 	uint32_t n_consumers;
 	/** Graph-owned payload storage for this output; zero for an input. */
-	uint32_t allocated_buffer_bytes;
+	uint64_t allocated_buffer_bytes;
 	/** Storage used internally when this output is not externally supplied. */
-	uint32_t internal_buffer_bytes;
+	uint64_t internal_buffer_bytes;
 	uint32_t reserved;
 };
 

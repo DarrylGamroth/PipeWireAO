@@ -1362,8 +1362,8 @@ static void on_stream_param_changed(void *data, uint32_t id, const struct spa_po
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(buffers,
 							1, MAX_BUFFERS),
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Int(size, 0, INT_MAX),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_CHOICE_RANGE_Int(stride, 0, INT_MAX),
+			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Long((int64_t)size, INT64_C(0), (int64_t)INT_MAX),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_CHOICE_RANGE_Long((int64_t)stride, INT64_C(0), (int64_t)INT_MAX),
 			SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1<<SPA_DATA_MemFd)));
 
 
@@ -2686,7 +2686,7 @@ void *pw_v4l2_mmap(void *addr, size_t length, int prot,
 	SPA_FLAG_SET(buf->v4l2.flags, V4L2_BUF_FLAG_MAPPED);
 
 	pw_log_info("file:%d addr:%p length:%zu prot:%d flags:%d fd:%"PRIi64
-			" offset:%"PRIi64" (%u - %u) -> %p (%s)" ,
+			" offset:%"PRIi64" (%"PRIu64" - %"PRIu64") -> %p (%s)" ,
 			file->fd, addr, length, prot, flags, data->fd, offset,
 			range.offset, range.size,
 			res, strerror(res == MAP_FAILED ? errno : 0));

@@ -88,7 +88,7 @@ struct spa_io_buffers {
  */
 struct spa_io_memory {
 	int32_t status;			/**< the status code */
-	uint32_t size;			/**< the size of \a data */
+	uint64_t size;			/**< the size of \a data */
 	void *data;			/**< a memory pointer */
 };
 #define SPA_IO_MEMORY_INIT  ((struct spa_io_memory) { SPA_STATUS_OK, 0, NULL, })
@@ -96,8 +96,8 @@ struct spa_io_memory {
 /** A range, suitable for input ports that can suggest a range to output ports */
 struct spa_io_range {
 	uint64_t offset;	/**< offset in range */
-	uint32_t min_size;	/**< minimum size of data */
-	uint32_t max_size;	/**< maximum size of data */
+	uint64_t min_size;	/**< minimum size of data */
+	uint64_t max_size;	/**< maximum size of data */
 };
 
 /**

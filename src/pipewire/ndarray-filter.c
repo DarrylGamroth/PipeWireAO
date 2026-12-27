@@ -98,7 +98,7 @@ struct ndarray_port {
 	uint32_t propagation;
 	struct spa_meta_requirement *metas;
 	size_t size;
-	int32_t stride;
+	int64_t stride;
 	void *filter_port;
 	_Atomic(struct pw_buffer *) pending_parameter;
 	_Atomic bool parameter_scheduled;
@@ -308,7 +308,7 @@ static void ingress_trace_dump(struct ingress_trace *trace)
 #endif
 
 static int checked_format_size(const struct pw_ndarray_filter_format *format,
-		size_t *size, int32_t *stride)
+		size_t *size, int64_t *stride)
 {
 	size_t elements = 1, bytes, contiguous;
 	uint32_t element_size, axis, i;
@@ -334,10 +334,10 @@ static int checked_format_size(const struct pw_ndarray_filter_format *format,
 	axis = format->layout == SPA_NDARRAY_LAYOUT_ROW_MAJOR
 		? format->n_dimensions - 1 : 0;
 	contiguous = (size_t)format->shape[axis] * element_size;
-	if (bytes > INT32_MAX || contiguous > INT32_MAX)
+	if (bytes > PTRDIFF_MAX || contiguous > INT64_MAX)
 		return -EOVERFLOW;
 	*size = bytes;
-	*stride = (int32_t)contiguous;
+	*stride = (int64_t)contiguous;
 	return 0;
 }
 
@@ -586,8 +586,8 @@ static int build_port_params(struct spa_pod_builder *builder,
 	spa_pod_builder_add(builder,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 64),
 			SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size, SPA_POD_Int((int32_t)port->size),
-			SPA_PARAM_BUFFERS_stride, SPA_POD_Int(port->stride),
+			SPA_PARAM_BUFFERS_size, SPA_POD_Long((int64_t)port->size),
+			SPA_PARAM_BUFFERS_stride, SPA_POD_Long((int64_t)port->stride),
 			SPA_PARAM_BUFFERS_dataType,
 			SPA_POD_CHOICE_FLAGS_Int((1u << SPA_DATA_MemPtr) | (1u << SPA_DATA_MemFd)), 0);
 	spa_pod_builder_add(builder, SPA_PARAM_BUFFERS_metaType,
@@ -816,7 +816,7 @@ static int project_buffer(struct pw_buffer *pw_buffer,
 	memset(view, 0, sizeof(*view));
 	view->struct_size = sizeof(*view);
 	view->data = SPA_PTROFF(data->data, data->chunk->offset, void);
-	view->size = (uint32_t)port->size;
+	view->size = port->size;
 	view->capacity = data->maxsize - data->chunk->offset;
 
 	view->n_metas = buffer->n_metas;
@@ -868,7 +868,7 @@ static void commit_output(const struct ndarray_port *port,
 		const struct pw_ndarray_filter_buffer *view SPA_UNUSED)
 {
 	struct spa_data *data = &pw_buffer->buffer->datas[0];
-	data->chunk->size = (uint32_t)port->size;
+	data->chunk->size = port->size;
 	data->chunk->stride = port->stride;
 	data->chunk->flags = 0;
 }

@@ -13,7 +13,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-const ABI_VERSION: u32 = 8;
+const ABI_VERSION: u32 = 9;
 const EXECUTOR_VERSION: u32 = 1;
 const DIRECTION_INPUT: u32 = 0;
 const DIRECTION_OUTPUT: u32 = 1;
@@ -42,10 +42,11 @@ const PROPERTY_WRITER_MASK: u64 = (1 << PROPERTY_WRITER_BITS) - 1;
 
 #[repr(C)]
 struct SpaChunk {
-    offset: u32,
-    size: u32,
-    stride: i32,
+    offset: u64,
+    size: u64,
+    stride: i64,
     flags: i32,
+    reserved: u32,
 }
 
 #[repr(C)]
@@ -53,8 +54,8 @@ struct SpaData {
     type_: u32,
     flags: u32,
     fd: i64,
-    mapoffset: u32,
-    maxsize: u32,
+    mapoffset: u64,
+    maxsize: u64,
     data: *mut c_void,
     chunk: *mut SpaChunk,
 }
@@ -73,6 +74,21 @@ struct SpaBuffer {
     metas: *mut SpaMeta,
     datas: *mut SpaData,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+
+    assert!(size_of::<SpaChunk>() == 32 && align_of::<SpaChunk>() == 8);
+    assert!(offset_of!(SpaChunk, offset) == 0 && offset_of!(SpaChunk, size) == 8);
+    assert!(offset_of!(SpaChunk, stride) == 16 && offset_of!(SpaChunk, flags) == 24);
+    assert!(offset_of!(SpaChunk, reserved) == 28);
+    assert!(size_of::<SpaData>() == 48 && align_of::<SpaData>() == 8);
+    assert!(offset_of!(SpaData, mapoffset) == 16 && offset_of!(SpaData, maxsize) == 24);
+    assert!(offset_of!(SpaData, data) == 32 && offset_of!(SpaData, chunk) == 40);
+    assert!(size_of::<SpaBuffer>() == 24 && align_of::<SpaBuffer>() == 8);
+    assert!(offset_of!(SpaBuffer, metas) == 8 && offset_of!(SpaBuffer, datas) == 16);
+};
 
 #[repr(C)]
 struct SpaMetaHeader {
@@ -1033,7 +1049,7 @@ unsafe extern "C" fn process(
                 *output_values.add(index) = *input_values.add(index) * gain * (*coefficients)[index]
             };
         }
-        unsafe { (*output_data.chunk).size = 4 * size_of::<f32>() as u32 };
+        unsafe { (*output_data.chunk).size = 4 * size_of::<f32>() as u64 };
         if !unsafe { copy_metadata(output.buffer, input.buffer) } { return -EINVAL; }
         0
     }))

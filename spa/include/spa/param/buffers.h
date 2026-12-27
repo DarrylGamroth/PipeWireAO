@@ -21,8 +21,8 @@ enum spa_param_buffers {
 	SPA_PARAM_BUFFERS_START,
 	SPA_PARAM_BUFFERS_buffers,	/**< number of buffers (Int) */
 	SPA_PARAM_BUFFERS_blocks,	/**< number of data blocks per buffer (Int) */
-	SPA_PARAM_BUFFERS_size,		/**< size of a data block memory (Int)*/
-	SPA_PARAM_BUFFERS_stride,	/**< stride of data block memory (Int) */
+	SPA_PARAM_BUFFERS_size,		/**< nonnegative data block size in bytes (Long)*/
+	SPA_PARAM_BUFFERS_stride,	/**< signed byte stride of data block memory (Long) */
 	SPA_PARAM_BUFFERS_align,	/**< alignment of data block memory (Int) */
 	SPA_PARAM_BUFFERS_dataType,	/**< possible memory types (flags choice Int, mask of enum spa_data_type) */
 	SPA_PARAM_BUFFERS_metaType,	/**< required meta data types (Int, mask of enum spa_meta_type) */

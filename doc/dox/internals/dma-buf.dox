@@ -218,8 +218,8 @@ Next make a \ref SPA_PARAM_Buffers that depends on the negotiation of the SyncTi
     spa_pod_builder_add(&b,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(8, 2, MAX_BUFFERS),
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(3),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_Int(size),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(data->stride),
+			SPA_PARAM_BUFFERS_size,    SPA_POD_Long((int64_t)size),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Long((int64_t)data->stride),
 			SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1<<SPA_DATA_DmaBuf)),
 			0);
     spa_pod_builder_prop(&b, SPA_PARAM_BUFFERS_metaType, SPA_POD_PROP_FLAG_MANDATORY);
@@ -241,8 +241,8 @@ was not negotiated:
 		SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
 		SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(8, 2, MAX_BUFFERS),
 		SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(1),
-		SPA_PARAM_BUFFERS_size,    SPA_POD_Int(size),
-		SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(data->stride),
+		SPA_PARAM_BUFFERS_size,    SPA_POD_Long((int64_t)size),
+		SPA_PARAM_BUFFERS_stride,  SPA_POD_Long((int64_t)data->stride),
 		SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1<<SPA_DATA_DmaBuf)));
 ```
 

@@ -203,8 +203,8 @@ static void make_endpoint(struct fixture *fixture, struct endpoint *endpoint,
 			SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(4),
 			SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size, SPA_POD_Int(WORDS * sizeof(uint32_t)),
-			SPA_PARAM_BUFFERS_stride, SPA_POD_Int(WORDS * sizeof(uint32_t)));
+			SPA_PARAM_BUFFERS_size, SPA_POD_Long((int64_t)WORDS * (int64_t)sizeof(uint32_t)),
+			SPA_PARAM_BUFFERS_stride, SPA_POD_Long((int64_t)WORDS * (int64_t)sizeof(uint32_t)));
 	for (uint32_t i = 0; i < (facts ? SPA_N_ELEMENTS(types) : 1); i++) {
 		params[n_params++] = spa_pod_builder_add_object(&builder,
 				SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,

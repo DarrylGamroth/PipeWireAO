@@ -14,6 +14,8 @@ struct test_node {
 	struct spa_node node;
 	struct spa_hook_list hooks;
 	uint32_t requested;
+	uint32_t plane_size;
+	struct spa_pod *proposal;
 	uint32_t required_meta;
 	bool required;
 	uint32_t metadata_size;
@@ -74,12 +76,15 @@ static int enum_params(void *object, int seq, enum spa_direction direction SPA_U
 			    SPA_POD_Id(type), SPA_PARAM_META_size, SPA_POD_Int(size),
 			    SPA_PARAM_META_required, SPA_POD_Bool(node->required),
 			    SPA_PARAM_META_features, SPA_POD_Int(node->metadata_features));
+		} else if (node->proposal) {
+			param = node->proposal;
 		} else {
 			param = spa_pod_builder_add_object(
 			    &builder, SPA_TYPE_OBJECT_ParamBuffers, id, SPA_PARAM_BUFFERS_buffers,
 			    SPA_POD_Int(node->requested), SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-			    SPA_PARAM_BUFFERS_size, SPA_POD_Int(64), SPA_PARAM_BUFFERS_stride,
-			    SPA_POD_Int(4), SPA_PARAM_BUFFERS_dataType,
+			    SPA_PARAM_BUFFERS_size, SPA_POD_Long((int64_t)(node->plane_size ? node->plane_size : 64)),
+			    SPA_PARAM_BUFFERS_stride,
+			    SPA_POD_Long(INT64_C(4)), SPA_PARAM_BUFFERS_dataType,
 			    SPA_POD_Int((1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd)),
 			    SPA_PARAM_BUFFERS_metaType, SPA_POD_Int(node->required_meta));
 		}
@@ -96,6 +101,123 @@ static const struct spa_node_methods methods = {
     .add_listener = add_listener,
     .port_enum_params = enum_params,
 };
+
+#if defined(__linux__) && PTRDIFF_MAX > INT32_MAX
+static void check_proposal(struct pw_context *context, struct spa_pod *a,
+		struct spa_pod *b, int64_t expected)
+{
+	struct test_node out = { .proposal = a }, in = { .proposal = b };
+	struct pw_buffers buffers = { 0 };
+	int res;
+
+	spa_hook_list_init(&out.hooks);
+	spa_hook_list_init(&in.hooks);
+	out.node.iface = SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_Node, SPA_VERSION_NODE, &methods, &out);
+	in.node.iface = SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_Node, SPA_VERSION_NODE, &methods, &in);
+	res = pw_buffers_negotiate(context, PW_BUFFERS_FLAG_SHARED, &out.node, 0, &in.node, 0, &buffers);
+	if (expected < 0) {
+		spa_assert_se(res < 0 && buffers.mem == NULL && buffers.n_buffers == 0);
+	} else {
+		spa_assert_se(res == 0 && buffers.n_buffers == 1);
+		spa_assert_se(buffers.buffers[0]->datas[0].maxsize == (uint64_t)expected);
+		pw_buffers_clear(&buffers);
+	}
+}
+
+static void check_byte_parameters(struct pw_context *context)
+{
+	uint8_t storage[4096];
+	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
+	const int64_t n = (INT64_C(1) << 32) + 4096;
+#define PROPOSAL(...) spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, \
+	SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(1), __VA_ARGS__)
+	struct spa_pod *empty = PROPOSAL(SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1));
+	struct spa_pod *fixed = PROPOSAL(SPA_PARAM_BUFFERS_size, SPA_POD_Long(n),
+		SPA_PARAM_BUFFERS_stride, SPA_POD_Long(-n));
+	struct spa_pod *range = PROPOSAL(SPA_PARAM_BUFFERS_size,
+		SPA_POD_CHOICE_RANGE_Long(n, n - 8, n + 8));
+	struct spa_pod *step = PROPOSAL(SPA_PARAM_BUFFERS_size,
+		SPA_POD_CHOICE_STEP_Long(n, n - 8, n + 8, INT64_C(4)));
+	struct spa_pod *enumerated = PROPOSAL(SPA_PARAM_BUFFERS_size,
+		SPA_POD_CHOICE_ENUM_Long(3, n, n, n + 4));
+	struct spa_pod *bad[] = {
+		PROPOSAL(SPA_PARAM_BUFFERS_size, SPA_POD_Int(8)),
+		PROPOSAL(SPA_PARAM_BUFFERS_stride, SPA_POD_Int(4)),
+		PROPOSAL(SPA_PARAM_BUFFERS_size, SPA_POD_Long(-INT64_C(1))),
+		PROPOSAL(SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Long(n, -INT64_C(1), n)),
+		PROPOSAL(SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Long(n, n + 8, n)),
+		PROPOSAL(SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_STEP_Long(n, n, n + 8, INT64_C(0))),
+		PROPOSAL(SPA_PARAM_BUFFERS_size, SPA_POD_Long(n), SPA_PARAM_BUFFERS_size, SPA_POD_Long(n)),
+	};
+#undef PROPOSAL
+	check_proposal(context, fixed, empty, n);
+	check_proposal(context, fixed, range, n);
+	check_proposal(context, step, fixed, n);
+	check_proposal(context, fixed, enumerated, n);
+	for (uint32_t i = 0; i < SPA_N_ELEMENTS(bad); i++) {
+		check_proposal(context, empty, bad[i], -1);
+		check_proposal(context, bad[i], empty, -1);
+	}
+}
+
+static void check_wide_pool(struct pw_context *context)
+{
+	/* Each slot fits 31 bits. The fifth slot starts above 4 GiB. */
+	struct test_node output = { .requested = 5, .plane_size = 1u << 30 }, input = output;
+	struct pw_buffers buffers = {0};
+	struct pw_memmap *window;
+	struct spa_data *last;
+	const uint64_t limit = UINT64_C(1) << 32;
+	uint32_t id;
+	unsigned char value;
+
+	spa_hook_list_init(&output.hooks);
+	spa_hook_list_init(&input.hooks);
+	output.node.iface =
+	    SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_Node, SPA_VERSION_NODE, &methods, &output);
+	input.node.iface =
+	    SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_Node, SPA_VERSION_NODE, &methods, &input);
+	spa_assert_se(pw_buffers_negotiate(context, PW_BUFFERS_FLAG_SHARED,
+			&output.node, 0, &input.node, 0, &buffers) == 0);
+	spa_assert_se(buffers.n_buffers == 5 && buffers.mem != NULL);
+	spa_assert_se(buffers.mem->size > limit && buffers.mem->map->size == buffers.mem->size);
+	last = buffers.buffers[4]->datas;
+	spa_assert_se(last->mapoffset > limit && last->maxsize == output.plane_size);
+	spa_assert_se(last->mapoffset + last->maxsize <= buffers.mem->size);
+	id = buffers.mem->id;
+	window = pw_mempool_map_id(context->pool, id, PW_MEMMAP_FLAG_READWRITE,
+			last->mapoffset, 1, NULL);
+	spa_assert_se(window && window->ptr == last->data);
+	*(unsigned char *)window->ptr = 55;
+	spa_assert_se(pread(last->fd, &value, 1, last->mapoffset) == 1 && value == 55);
+	spa_assert_se(*(unsigned char *)buffers.buffers[0]->datas->data == 0);
+	pw_buffers_clear(&buffers);
+	spa_assert_se(*(unsigned char *)window->ptr == 55);
+	pw_memmap_free(window);
+	spa_assert_se(pw_mempool_find_id(context->pool, id) == NULL);
+}
+#endif
+
+static void check_invalid_alignment(struct pw_context *context)
+{
+	struct test_node output = {.requested = 2}, input = {.requested = 2};
+	struct pw_buffers buffers = {0};
+	const uint32_t flags[] = { 0, PW_BUFFERS_FLAG_SHARED };
+
+	spa_hook_list_init(&output.hooks);
+	spa_hook_list_init(&input.hooks);
+	output.node.iface =
+	    SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_Node, SPA_VERSION_NODE, &methods, &output);
+	input.node.iface =
+	    SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_Node, SPA_VERSION_NODE, &methods, &input);
+	pw_properties_set(context->properties, PW_KEY_CPU_MAX_ALIGN, "96");
+	for (uint32_t i = 0; i < SPA_N_ELEMENTS(flags); i++) {
+		spa_assert_se(pw_buffers_negotiate(context, flags[i], &output.node, 0,
+						    &input.node, 0, &buffers) == -EINVAL);
+		spa_assert_se(buffers.n_buffers == 0 && buffers.buffers == NULL && buffers.mem == NULL);
+	}
+	pw_properties_set(context->properties, PW_KEY_CPU_MAX_ALIGN, NULL);
+}
 
 static void check_negotiate(struct pw_context *context, uint32_t flags, uint32_t requested,
 			    uint32_t minimum)
@@ -210,6 +332,11 @@ int main(int argc, char *argv[])
 	context.settings.link_max_buffers = 16;
 	context.sc_pagesize = sysconf(_SC_PAGESIZE);
 	spa_assert_se(context.properties != NULL && context.pool != NULL);
+	check_invalid_alignment(&context);
+#if defined(__linux__) && PTRDIFF_MAX > INT32_MAX
+	check_wide_pool(&context);
+	check_byte_parameters(&context);
+#endif
 	for (uint32_t mode = 0; mode < SPA_N_ELEMENTS(modes); mode++) {
 		for (uint32_t combination = 0; combination < (1u << SPA_N_ELEMENTS(extras));
 		     combination++) {

@@ -1624,7 +1624,8 @@ static int configure_playback(struct impl *impl)
 			sizeof(buffer));
 	const struct spa_pod *params[2 + MAX_METAS];
 	struct spa_buffer *sample;
-	uint32_t data_types, i, n_params = 0, size = 0;
+	uint32_t data_types, i, n_params = 0;
+	uint64_t size = 0;
 	int result;
 
 	if (impl->playback == NULL)
@@ -1636,7 +1637,7 @@ static int configure_playback(struct impl *impl)
 		return result;
 	sample = impl->inputs[0].capture->buffer;
 	for (i = 0; i < sample->n_datas; i++) {
-		if (sample->datas[i].maxsize > INT32_MAX) {
+		if (sample->datas[i].maxsize > INT64_MAX) {
 			result = -EOVERFLOW;
 			goto done;
 		}
@@ -1652,7 +1653,7 @@ static int configure_playback(struct impl *impl)
 			SPA_POD_Int((int32_t)impl->n_capture_buffers),
 			SPA_PARAM_BUFFERS_blocks,
 			SPA_POD_Int((int32_t)sample->n_datas),
-			SPA_PARAM_BUFFERS_size, SPA_POD_Int((int32_t)size),
+			SPA_PARAM_BUFFERS_size, SPA_POD_Long((int64_t)size),
 			SPA_PARAM_BUFFERS_dataType,
 			SPA_POD_CHOICE_FLAGS_Int(data_types));
 	for (i = 0; i < sample->n_metas; i++) {

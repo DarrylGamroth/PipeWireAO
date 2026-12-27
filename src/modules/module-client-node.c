@@ -38,7 +38,7 @@
  * interface.
  *
  * In some cases, it is possible to use this factory directly (the PipeWire JACK
- * implementation does this). With \ref pw_core_create_object() on the `client-node`
+ * implementation does this). With \ref pw_core_create_object() on the `PW_CLIENT_NODE_FACTORY`
  * factory will result in a \ref PW_TYPE_INTERFACE_ClientNode proxy that can be
  * used to control the server side created \ref pw_impl_node.
  *
@@ -143,12 +143,8 @@ static void *create_object(void *_data,
 		goto error_resource;
 	}
 
-	if (version == 0) {
-		result = NULL;
-		errno = ENOTSUP;
-	} else {
-		result = pw_impl_client_node_new(node_resource, properties, true);
-	}
+	/* The constructor checks the ABI and releases the resource on failure. */
+	result = pw_impl_client_node_new(node_resource, properties, true);
 	if (result == NULL) {
 		res = -errno;
 		goto error_node;
@@ -235,7 +231,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	PW_LOG_TOPIC_INIT(mod_topic);
 
 	factory = pw_context_create_factory(context,
-				 "client-node",
+				 PW_CLIENT_NODE_FACTORY,
 				 PW_TYPE_INTERFACE_ClientNode,
 				 PW_VERSION_CLIENT_NODE,
 				 NULL,

@@ -789,7 +789,7 @@ static int negotiate_formats(struct data *data)
 	struct spa_pod_builder b = { 0 };
 	uint8_t buffer[4096];
 	uint32_t state = 0;
-	size_t buffer_size = 1024;
+	int64_t buffer_size = 1024;
 
 	/* set the sink and source formats */
 	spa_pod_builder_init(&b, buffer, sizeof(buffer));
@@ -828,15 +828,18 @@ static int negotiate_formats(struct data *data)
 		return res ? res : -ENOTSUP;
 	spa_pod_fixate(param);
 	if ((res = spa_pod_parse_object(param, SPA_TYPE_OBJECT_ParamBuffers, NULL,
-		SPA_PARAM_BUFFERS_size, SPA_POD_Int(&buffer_size))) < 0)
+		SPA_PARAM_BUFFERS_size, SPA_POD_Long(&buffer_size))) < 0)
 		return res;
+
+	if (buffer_size < 0 || buffer_size > UINT32_MAX)
+		return -EINVAL;
 
 	/* use buffers on the source and sink */
 	init_buffer(data, data->source_buffers, data->source_buffer, 1, buffer_size);
 	if ((res = spa_node_port_use_buffers(data->source_node,
 		SPA_DIRECTION_OUTPUT, 0, 0, data->source_buffers, 1)) < 0)
 		return res;
-	printf("allocated and assigned buffer (%zu) to source node %p\n", buffer_size, data->source_node);
+	printf("allocated and assigned buffer (%"PRId64") to source node %p\n", buffer_size, data->source_node);
 	if ((res = spa_node_port_use_buffers(data->sink_node,
 		SPA_DIRECTION_INPUT, 0, 0, data->source_buffers, 1)) < 0)
 		return res;
