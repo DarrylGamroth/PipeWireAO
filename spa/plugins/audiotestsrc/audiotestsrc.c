@@ -373,7 +373,8 @@ static int make_buffer(struct impl *this)
 	b->outstanding = true;
 
 	d = b->outbuf->datas;
-	maxsize = d[0].maxsize;
+	/* The test generator and ring indices process one 32-bit quantum. */
+	maxsize = SPA_MIN(d[0].maxsize, UINT32_MAX);
 	data = d[0].data;
 
 	n_bytes = maxsize;

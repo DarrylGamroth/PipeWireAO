@@ -261,7 +261,7 @@ static int make_buffer(struct impl *this)
 	struct buffer *b;
 	struct port *port = &this->port;
 	struct spa_io_buffers *io = port->io;
-	uint32_t n_bytes;
+	uint64_t n_bytes;
 
 	if (spa_list_is_empty(&port->empty)) {
 		spa_log_error(this->log, "%p: out of buffers", this);

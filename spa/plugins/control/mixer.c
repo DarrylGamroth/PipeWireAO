@@ -3,6 +3,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include <errno.h>
+#include <inttypes.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -762,13 +763,17 @@ static int impl_node_process(void *object)
 
 		d = inport->buffers[inio->buffer_id].buffer->datas;
 
-		spa_pod_parser_init_from_data(&inport->parser, d->data, d->maxsize,
-				d->chunk->offset, d->chunk->size);
+		/* A POD sequence has a 32-bit extent even in a wide allocation. */
+		if (d->chunk->offset > d->maxsize || d->chunk->size > UINT32_MAX ||
+		    d->chunk->size > d->maxsize - d->chunk->offset)
+			return -EINVAL;
+		spa_pod_parser_init(&inport->parser,
+				SPA_PTROFF(d->data, d->chunk->offset, void), (uint32_t)d->chunk->size);
 
 		if (spa_pod_parser_push_sequence_body(&inport->parser,
 					&inport->frame, &seq, &seq_body) < 0) {
-			spa_log_trace_fp(this->log, "%p: skip input idx:%d max:%u "
-					"offset:%u size:%u", this, inport->id,
+			spa_log_trace_fp(this->log, "%p: skip input idx:%d max:%"PRIu64" "
+					"offset:%"PRIu64" size:%"PRIu64, this, inport->id,
 					d->maxsize, d->chunk->offset, d->chunk->size);
 			continue;
 		}
@@ -786,7 +791,7 @@ static int impl_node_process(void *object)
 	d = outb->buffer->datas;
 
 	/* prepare to write into output */
-	spa_pod_builder_init(&builder, d->data, d->maxsize);
+	spa_pod_builder_init(&builder, d->data, SPA_MIN(d->maxsize, UINT32_MAX));
 	spa_pod_builder_push_sequence(&builder, &f, 0);
 
 	/* merge sort all sequences into output buffer */
@@ -855,9 +860,9 @@ static int impl_node_process(void *object)
 	}
 	spa_pod_builder_pop(&builder, &f);
 
-	if (builder.state.offset > d->maxsize) {
-		spa_log_warn(this->log, "%p: control overflow %d > %d",
-				this, builder.state.offset, d->maxsize);
+	if (builder.state.offset > builder.size) {
+		spa_log_warn(this->log, "%p: control overflow %u > %u",
+				this, builder.state.offset, builder.size);
 		builder.state.offset = 0;
 	}
 
