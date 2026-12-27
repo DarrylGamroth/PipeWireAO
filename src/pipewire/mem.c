@@ -183,9 +183,9 @@ struct memblock_events {
 struct mapping {
 	struct memblock *block;
 	int ref;
-	uint32_t offset;
-	uint32_t size;
-	unsigned int do_unmap:1;
+	uint64_t offset;
+	uint64_t size;
+	enum pw_memmap_flags flags;
 	struct spa_list link;
 	void *ptr;
 };
@@ -262,254 +262,143 @@ void pw_mempool_add_listener(struct pw_mempool *pool,
 	spa_hook_list_append(&impl->listener_list, listener, events, data);
 }
 
-#if 0
-/** Map a memblock
- * \param mem a memblock
- * \return 0 on success, < 0 on error
- */
-SPA_EXPORT
-int pw_memblock_map_old(struct pw_memblock *mem)
-{
-	if (mem->ptr != NULL)
-		return 0;
-
-	if (mem->flags & PW_MEMBLOCK_FLAG_MAP_READWRITE) {
-		int prot = 0;
-
-		if (mem->flags & PW_MEMBLOCK_FLAG_MAP_READ)
-			prot |= PROT_READ;
-		if (mem->flags & PW_MEMBLOCK_FLAG_MAP_WRITE)
-			prot |= PROT_WRITE;
-
-		if (mem->flags & PW_MEMBLOCK_FLAG_MAP_TWICE) {
-			void *ptr, *wrap;
-
-			mem->ptr =
-			    mmap(NULL, mem->size << 1, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1,
-				 0);
-			if (mem->ptr == MAP_FAILED)
-				return -errno;
-
-			ptr =
-			    mmap(mem->ptr, mem->size, prot, MAP_FIXED | MAP_SHARED, mem->fd,
-				 mem->offset);
-			if (ptr != mem->ptr) {
-				munmap(mem->ptr, mem->size << 1);
-				return -ENOMEM;
-			}
-
-			wrap = SPA_PTROFF(mem->ptr, mem->size, void);
-
-			ptr =
-			    mmap(wrap, mem->size, prot, MAP_FIXED | MAP_SHARED,
-				 mem->fd, mem->offset);
-			if (ptr != wrap) {
-				munmap(mem->ptr, mem->size << 1);
-				return -ENOMEM;
-			}
-		} else {
-			mem->ptr = mmap(NULL, mem->size, prot, MAP_SHARED, mem->fd, 0);
-			if (mem->ptr == MAP_FAILED)
-				return -errno;
-		}
-	} else {
-		mem->ptr = NULL;
-	}
-
-	pw_log_debug("%p: map to %p", mem, mem->ptr);
-
-	return 0;
-}
-#endif
-
-static struct mapping * memblock_find_mapping(struct memblock *b,
-		uint32_t flags, uint32_t offset, uint32_t size)
+static struct mapping *memblock_find_mapping(struct memblock *b,
+		enum pw_memmap_flags flags, uint64_t offset, uint64_t size)
 {
 	struct mapping *m;
-	struct pw_mempool *pool = b->this.pool;
 
 	spa_list_for_each(m, &b->mappings, link) {
-		pw_log_debug("%p: check %p offset:(%u <= %u) end:(%u >= %u)",
-				pool, m, m->offset, offset, m->offset + m->size,
-				offset + size);
-		if (m->offset <= offset && (m->offset + m->size) >= (offset + size)) {
-			pw_log_debug("%p: found %p id:%u fd:%d offs:%u size:%u ref:%d",
-					pool, &b->this, b->this.id, b->this.fd,
-					offset, size, b->this.ref);
+		if (m->flags == flags && offset >= m->offset &&
+		    size <= m->size && offset - m->offset <= m->size - size)
 			return m;
-		}
 	}
 	return NULL;
 }
 
-static struct mapping * memblock_map(struct memblock *b,
-		enum pw_memmap_flags flags, uint32_t offset, uint32_t size)
+static struct mapping *memblock_map(struct memblock *b, enum pw_memmap_flags flags,
+		const struct pw_map_range *range)
 {
-	struct mempool *p = SPA_CONTAINER_OF(b->this.pool, struct mempool, this);
 	struct mapping *m;
-	void *ptr;
-	int prot = 0, fl = 0;
+	int prot = 0, fl = (flags & PW_MEMMAP_FLAG_PRIVATE) ? MAP_PRIVATE : MAP_SHARED;
 
 	if (flags & PW_MEMMAP_FLAG_READ)
 		prot |= PROT_READ;
 	if (flags & PW_MEMMAP_FLAG_WRITE)
 		prot |= PROT_WRITE;
-
-	if (flags & PW_MEMMAP_FLAG_PRIVATE)
-		fl |= MAP_PRIVATE;
-	else
-		fl |= MAP_SHARED;
-
 	if (flags & PW_MEMMAP_FLAG_LOCKED)
 		fl |= MAP_LOCKED;
 
-	if (flags & PW_MEMMAP_FLAG_TWICE) {
-		pw_log_error("%p: implement me PW_MEMMAP_FLAG_TWICE", p);
-		errno = ENOTSUP;
+	m = calloc(1, sizeof(*m));
+	if (m == NULL)
+		return NULL;
+	m->ptr = mmap(NULL, (size_t)range->size, prot, fl, b->this.fd, (off_t)range->offset);
+	if (m->ptr == MAP_FAILED) {
+		int err = errno;
+		pw_log_error("%p: failed to mmap fd:%d offset:%"PRIu64" size:%"PRIu64": %m",
+				b->this.pool, b->this.fd, range->offset, range->size);
+		free(m);
+		errno = err;
 		return NULL;
 	}
-
-	if ((b->this.flags & PW_MEMBLOCK_FLAG_UNMAPPABLE)) {
-		pw_log_error("%p: block:%p can't be mmaped", p, &b->this);
-		errno = EPERM;
-		return NULL;
-	}
-	if (b->this.fd == -1) {
-		pw_log_error("%p: block:%p cannot map memory with stale fd", p, b);
-		errno = EINVAL;
-		return NULL;
-	}
-
-	ptr = mmap(NULL, size, prot, fl, b->this.fd, offset);
-	if (ptr == MAP_FAILED) {
-		pw_log_error("%p: Failed to mmap memory fd:%d offset:%u size:%u: %m",
-				p, b->this.fd, offset, size);
-		return NULL;
-	}
-
-	m = calloc(1, sizeof(struct mapping));
-	if (m == NULL) {
-		munmap(ptr, size);
-		return NULL;
-	}
-	m->ptr = ptr;
-	m->do_unmap = true;
 	m->block = b;
-	m->offset = offset;
-	m->size = size;
-	b->this.ref++;
+	m->offset = range->offset;
+	m->size = range->size;
+	m->flags = flags;
 	spa_list_append(&b->mappings, &m->link);
-
-        pw_log_debug("%p: block:%p fd:%d flags:%08x map:%p ptr:%p (%u %u) block-ref:%d", p, &b->this,
-			b->this.fd, b->this.flags, m, m->ptr, offset, size, b->this.ref);
-
 	return m;
 }
 
 static void mapping_free(struct mapping *m)
 {
-	struct memblock *b = m->block;
-	struct mempool *p = SPA_CONTAINER_OF(b->this.pool, struct mempool, this);
-
-        pw_log_debug("%p: mapping:%p block:%p fd:%d ptr:%p size:%u block-ref:%d",
-			p, m, b, b->this.fd, m->ptr, m->size, b->this.ref);
-
-	if (m->do_unmap)
-		munmap(m->ptr, m->size);
-	spa_list_remove(&m->link);
+	if (munmap(m->ptr, (size_t)m->size) < 0)
+		pw_log_warn("failed to unmap %p size:%"PRIu64": %m", m->ptr, m->size);
+	if (m->block)
+		spa_list_remove(&m->link);
 	free(m);
 }
 
-static void mapping_unmap(struct mapping *m)
+/* Check the current file length even when an earlier mmap covers the range.
+ * Page padding and a file shrunk since import are not usable storage. */
+static int check_file_range(struct pw_memblock *block, uint64_t offset, uint64_t size)
 {
-	struct memblock *b = m->block;
-	struct mempool *p = SPA_CONTAINER_OF(b->this.pool, struct mempool, this);
-        pw_log_debug("%p: mapping:%p block:%p fd:%d ptr:%p size:%u block-ref:%d",
-			p, m, b, b->this.fd, m->ptr, m->size, b->this.ref);
-	mapping_free(m);
-	pw_memblock_unref(&b->this);
-}
-
-SPA_EXPORT
-struct pw_memmap * pw_memblock_map(struct pw_memblock *block,
-		enum pw_memmap_flags flags, uint32_t offset, uint32_t size, uint32_t tag[5])
-{
-	struct memblock *b = SPA_CONTAINER_OF(block, struct memblock, this);
-	struct mempool *p = SPA_CONTAINER_OF(block->pool, struct mempool, this);
-	struct mapping *m;
-	struct memmap *mm;
 	struct stat sb;
 
-	if (b->this.fd == -1) {
-		pw_log_error("%p: block:%p cannot map memory with stale fd", p, block);
-		errno = EINVAL;
-		return NULL;
-	}
+	if (block->fd == -1 || size == 0)
+		return -EINVAL;
+	if (block->flags & PW_MEMBLOCK_FLAG_UNMAPPABLE)
+		return -EPERM;
+	if (fstat(block->fd, &sb) < 0)
+		return -errno;
+	if (sb.st_size < 0 || offset > (uint64_t)sb.st_size ||
+	    size > (uint64_t)sb.st_size - offset)
+		return -EINVAL;
+	return 0;
+}
 
-	if (fstat(b->this.fd, &sb) != 0)
-		return NULL;
+static struct pw_memmap *memmap_new(struct memblock *b, struct mapping *m,
+		uint64_t offset, uint64_t size, uint32_t tag[5])
+{
+	struct memmap *mm = calloc(1, sizeof(*mm));
 
-	const bool valid = (int64_t) offset + size <= (int64_t) sb.st_size;
-	pw_log(valid ? SPA_LOG_LEVEL_DEBUG : SPA_LOG_LEVEL_ERROR,
-		"%p: block %p[%u] mapping %" PRIu32 "+%" PRIu32 " of file=%d/%" PRIu64 ":%" PRIu64 " with size=%" PRId64,
-		block->pool, block, block->id,
-		offset, size,
-		block->fd, (uint64_t) sb.st_dev, (uint64_t) sb.st_ino,
-		(int64_t) sb.st_size);
-
-	if (!valid) {
-		errno = EINVAL;
-		return NULL;
-	}
-
-	m = memblock_find_mapping(b, flags, offset, size);
-	if (m == NULL) {
-		struct pw_map_range range;
-		uint32_t page_size = b->this.page_size != 0 ?
-			b->this.page_size : p->pagesize;
-
-		if (pw_map_range_init(&range, offset, size, page_size) < 0) {
-			errno = EOVERFLOW;
-			return NULL;
-		}
-
-		m = memblock_map(b, flags, range.offset, range.size);
-		if (m == NULL)
-			return NULL;
-	}
-
-	mm = calloc(1, sizeof(struct memmap));
 	if (mm == NULL) {
 		if (m->ref == 0)
-			mapping_unmap(m);
+			mapping_free(m);
 		return NULL;
 	}
 
+	/* Each view keeps its block alive, including when it reuses the default
+	 * mapping. An imported view also retains the mapping's original owner. */
+	b->this.ref++;
+	if (m->block != b)
+		m->block->this.ref++;
 	m->ref++;
 	mm->mapping = m;
-	mm->this.block = block;
-	mm->this.flags = flags;
+	mm->this.block = &b->this;
+	mm->this.flags = m->flags;
 	mm->this.offset = offset;
 	mm->this.size = size;
 	mm->this.ptr = SPA_PTROFF(m->ptr, offset - m->offset, void);
-
-        pw_log_debug("%p: map:%p block:%p fd:%d flags:%08x ptr:%p (%u %u) mapping:%p ref:%d", p,
-			&mm->this, b, b->this.fd, b->this.flags, mm->this.ptr, offset, size, m, m->ref);
-
-	if (tag) {
+	if (tag)
 		memcpy(mm->this.tag, tag, sizeof(mm->this.tag));
-		pw_log_debug("%p: tag:%u:%u:%u:%u:%u", p,
-			tag[0], tag[1], tag[2], tag[3], tag[4]);
-	}
-
 	spa_list_append(&b->memmaps, &mm->link);
 
+	pw_log_debug("%p: block:%p fd:%d map:%p ptr:%p offset:%"PRIu64" size:%"PRIu64" ref:%d",
+			b->this.pool, &b->this, b->this.fd, m, mm->this.ptr, offset, size, m->ref);
 	return &mm->this;
 }
 
 SPA_EXPORT
+struct pw_memmap * pw_memblock_map(struct pw_memblock *block,
+		enum pw_memmap_flags flags, uint64_t offset, uint64_t size, uint32_t tag[5])
+{
+	struct memblock *b = SPA_CONTAINER_OF(block, struct memblock, this);
+	struct mempool *p = SPA_CONTAINER_OF(block->pool, struct mempool, this);
+	struct mapping *m;
+	struct pw_map_range range;
+	int res;
+
+	if (flags & PW_MEMMAP_FLAG_TWICE) {
+		errno = ENOTSUP;
+		return NULL;
+	}
+	res = pw_map_range_init(&range, offset, size,
+			block->page_size != 0 ? block->page_size : p->pagesize);
+	if (res >= 0)
+		res = check_file_range(block, offset, size);
+	if (res < 0) {
+		errno = -res;
+		return NULL;
+	}
+
+	m = memblock_find_mapping(b, flags, offset, size);
+	if (m == NULL && (m = memblock_map(b, flags, &range)) == NULL)
+		return NULL;
+	return memmap_new(b, m, offset, size, tag);
+}
+
+SPA_EXPORT
 struct pw_memmap * pw_mempool_map_id(struct pw_mempool *pool,
-		uint32_t id, enum pw_memmap_flags flags, uint32_t offset, uint32_t size, uint32_t tag[5])
+		uint32_t id, enum pw_memmap_flags flags, uint64_t offset, uint64_t size, uint32_t tag[5])
 {
 	struct mempool *impl = SPA_CONTAINER_OF(pool, struct mempool, this);
 	struct memblock *b;
@@ -527,27 +416,27 @@ int pw_memmap_free(struct pw_memmap *map)
 {
 	struct memmap *mm;
 	struct mapping *m;
-	struct memblock *b;
-	struct mempool *p;
+	struct pw_memblock *block;
+	struct memblock *owner;
 
 	if (map == NULL)
 		return 0;
 
 	mm = SPA_CONTAINER_OF(map, struct memmap, this);
+	block = map->block;
 	m = mm->mapping;
-	b = m->block;
-	p = SPA_CONTAINER_OF(b->this.pool, struct mempool, this);
-
-        pw_log_debug("%p: map:%p block:%p fd:%d ptr:%p mapping:%p ref:%d", p,
-			&mm->this, b, b->this.fd, mm->this.ptr, m, m->ref);
-
+	owner = m->block;
 	spa_list_remove(&mm->link);
-
 	if (--m->ref == 0)
-		mapping_unmap(m);
-
+		mapping_free(m);
+	if (owner && &owner->this != block)
+		pw_memblock_unref(&owner->this);
+	/* The allocation's own map has no extra reference to its block. */
+	if (block->map == map)
+		block->map = NULL;
+	else
+		pw_memblock_unref(block);
 	free(mm);
-
 	return 0;
 }
 
@@ -572,11 +461,12 @@ static inline enum pw_memmap_flags block_flags_to_mem(enum pw_memblock_flags fla
  */
 SPA_EXPORT
 struct pw_memblock * pw_mempool_alloc(struct pw_mempool *pool, enum pw_memblock_flags flags,
-		uint32_t type, size_t size)
+		uint32_t type, uint64_t size)
 {
 	struct mempool *impl = SPA_CONTAINER_OF(pool, struct mempool, this);
 	struct memblock *b;
-	size_t allocation_size = size;
+	uint64_t allocation_size = size;
+	struct pw_map_range range;
 	bool try_huge = false;
 	int res;
 
@@ -589,17 +479,22 @@ struct pw_memblock * pw_mempool_alloc(struct pw_mempool *pool, enum pw_memblock_
 		pw_log_error("%p: alloc failure: only MemFd is supported", pool);
 		goto error_free;
 	}
-	if (size > UINT32_MAX) {
+	if (size > INT64_MAX || (off_t)size < 0 || (uint64_t)(off_t)size != size) {
 		res = -EOVERFLOW;
-		pw_log_error("%p: alloc failure: size %zu exceeds memblock ABI", pool, size);
+		pw_log_error("%p: alloc failure: size %"PRIu64" exceeds file limit", pool, size);
 		goto error_free;
+	}
+
+	if (flags & PW_MEMBLOCK_FLAG_MAP) {
+		res = pw_map_range_init(&range, 0, size, impl->pagesize);
+		if (res < 0)
+			goto error_free;
 	}
 
 	b->this.ref = 1;
 	b->this.pool = pool;
 	b->this.flags = flags & ~PW_MEMBLOCK_FLAG_HUGE_PAGES;
 	b->this.type = type;
-	b->this.size = (uint32_t)size;
 	b->this.page_size = impl->pagesize;
 	spa_list_init(&b->mappings);
 	spa_list_init(&b->memmaps);
@@ -623,7 +518,7 @@ retry_memfd:
 	if (try_huge)
 		create_flags |= memblock_huge_memfd_flags(flags);
 	snprintf(name, sizeof(name),
-		 "pipewire-memfd:flags=0x%08x,type=%" PRIu32 ",size=%zu",
+		 "pipewire-memfd:flags=0x%08x,type=%" PRIu32 ",size=%"PRIu64,
 		 (unsigned int) flags, type, size);
 
 	b->this.fd = pw_memfd_create(name, create_flags);
@@ -637,9 +532,11 @@ retry_memfd:
 	if (try_huge) {
 		uint32_t page_size = memfd_huge_page_size(b->this.fd);
 
-		if (page_size == 0 || size > UINT32_MAX - (page_size - 1U))
+		if (pw_map_range_init(&range, 0, size, page_size) < 0 ||
+		    range.size > INT64_MAX || (off_t)range.size < 0 ||
+		    (uint64_t)(off_t)range.size != range.size)
 			goto fallback_huge_close;
-		allocation_size = SPA_ROUND_UP_N(size, (size_t)page_size);
+		allocation_size = range.size;
 		b->this.flags |= PW_MEMBLOCK_FLAG_HUGE_PAGES;
 		b->this.page_size = page_size;
 	} else {
@@ -671,7 +568,7 @@ retry_memfd:
 
 	do {
 		snprintf(filename, sizeof(filename),
-			 "/pipewire-shm:pid=%d,serial=%u,flags=0x%08x,type=%" PRIu32 ",size=%zu",
+			 "/pipewire-shm:pid=%d,serial=%u,flags=0x%08x,type=%" PRIu32 ",size=%"PRIu64,
 			 (int) getpid(), SPA_ATOMIC_INC(serial), (unsigned int) flags, type, size);
 		b->this.fd = shm_open(filename, O_CREAT | O_EXCL | O_RDWR, 0600);
 	} while (b->this.fd == -1 && errno == EEXIST);
@@ -682,10 +579,10 @@ retry_memfd:
 	}
 	shm_unlink(filename);
 #endif
-	b->this.size = (uint32_t)allocation_size;
+	b->this.size = allocation_size;
 	pw_log_debug("%p: new fd:%d", pool, b->this.fd);
 
-	if (ftruncate(b->this.fd, allocation_size) < 0) {
+	if (ftruncate(b->this.fd, (off_t)allocation_size) < 0) {
 #ifdef HAVE_MEMFD_CREATE
 		if (try_huge)
 			goto fallback_huge_close;
@@ -708,7 +605,7 @@ retry_memfd:
 #endif
 	if (flags & PW_MEMBLOCK_FLAG_MAP && allocation_size > 0) {
 		b->this.map = pw_memblock_map(&b->this,
-				block_flags_to_mem(flags), 0, (uint32_t)allocation_size, NULL);
+				block_flags_to_mem(flags), 0, allocation_size, NULL);
 		if (b->this.map == NULL) {
 #ifdef HAVE_MEMFD_CREATE
 			if (try_huge)
@@ -718,12 +615,18 @@ retry_memfd:
 			pw_log_warn("%p: Failed to map: %m", pool);
 			goto error_close;
 		}
+		/* The default view belongs to the block, so it must not pin it. */
 		b->this.ref--;
 	}
 
 	b->this.id = pw_map_insert_new(&impl->map, b);
+	if (b->this.id == SPA_ID_INVALID) {
+		res = -ENOMEM;
+		pw_memmap_free(b->this.map);
+		goto error_close;
+	}
 	spa_list_append(&impl->blocks, &b->link);
-	pw_log_debug("%p: block:%p id:%d type:%u flags:%08x size:%u page-size:%u", pool,
+	pw_log_debug("%p: block:%p id:%d type:%u flags:%08x size:%"PRIu64" page-size:%u", pool,
 			&b->this, b->this.id, type, b->this.flags,
 			b->this.size, b->this.page_size);
 
@@ -802,6 +705,20 @@ struct pw_memblock * pw_mempool_import(struct pw_mempool *pool,
 	b->this.pool = pool;
 	b->this.type = type;
 	b->this.fd = fd;
+	if (type == SPA_DATA_MemFd) {
+		struct stat sb;
+
+		if (fstat(fd, &sb) < 0) {
+			free(b);
+			return NULL;
+		}
+		if (sb.st_size < 0) {
+			free(b);
+			errno = EOVERFLOW;
+			return NULL;
+		}
+		b->this.size = (uint64_t)sb.st_size;
+	}
 	b->this.flags = flags & ~PW_MEMBLOCK_FLAG_HUGE_PAGES;
 	b->this.page_size = impl->pagesize;
 #ifdef HAVE_MEMFD_CREATE
@@ -815,6 +732,11 @@ struct pw_memblock * pw_mempool_import(struct pw_mempool *pool,
 	}
 #endif
 	b->this.id = pw_map_insert_new(&impl->map, b);
+	if (b->this.id == SPA_ID_INVALID) {
+		free(b);
+		errno = ENOMEM;
+		return NULL;
+	}
 	spa_list_append(&impl->blocks, &b->link);
 
 	pw_log_debug("%p: block:%p id:%u flags:%08x type:%u fd:%d",
@@ -870,7 +792,7 @@ struct pw_memblock * pw_mempool_import_block(struct pw_mempool *pool,
 		while (bmem->owner)
 			bmem = bmem->owner;
 
-		if (!(bmem->this.flags & PW_MEMBLOCK_FLAG_DONT_CLOSE)) {
+		if (bmem != b && !(bmem->this.flags & PW_MEMBLOCK_FLAG_DONT_CLOSE)) {
 			b->owner = bmem;
 			spa_hook_list_append(&bmem->listener_list, &b->owner_listener, &memblock_events, b);
 		}
@@ -879,56 +801,62 @@ struct pw_memblock * pw_mempool_import_block(struct pw_mempool *pool,
 	return block;
 }
 
+/* Look up a logical view, excluding mmap page padding. */
+static struct memmap *mempool_find_view(struct pw_mempool *pool,
+		const void *data, uint64_t size)
+{
+	struct mempool *impl = SPA_CONTAINER_OF(pool, struct mempool, this);
+	struct memblock *b;
+	struct memmap *mm;
+
+	spa_list_for_each(b, &impl->blocks, link) {
+		spa_list_for_each(mm, &b->memmaps, link) {
+			uintptr_t start = (uintptr_t)mm->this.ptr;
+			if ((uintptr_t)data >= start && size <= mm->this.size &&
+			    (uintptr_t)data - start <= mm->this.size - size)
+				return mm;
+		}
+	}
+	return NULL;
+}
+
 SPA_EXPORT
 struct pw_memmap * pw_mempool_import_map(struct pw_mempool *pool,
-		struct pw_mempool *other, void *data, uint32_t size, uint32_t tag[5])
+		struct pw_mempool *other, void *data, uint64_t size, uint32_t tag[5])
 {
-	struct pw_memblock *old, *block;
-	struct memblock *b;
+	struct pw_memblock *block;
 	struct pw_memmap *map;
-	uint32_t offset;
+	struct memmap *source;
+	uint64_t offset;
+	int res;
 
-	old = pw_mempool_find_ptr(other, data);
-	if (old == NULL || old->map == NULL) {
+	if (size == 0) {
+		errno = EINVAL;
+		return NULL;
+	}
+	source = mempool_find_view(other, data, size);
+	if (source == NULL) {
 		errno = EFAULT;
 		return NULL;
 	}
-
-	block = pw_mempool_import_block(pool, old);
-	if (block == NULL)
+	if (source->mapping->block == NULL || (source->this.flags & PW_MEMMAP_FLAG_PRIVATE)) {
+		errno = EINVAL;
 		return NULL;
-
-	if (block->ref == 1) {
-		struct mapping *m;
-
-		b = SPA_CONTAINER_OF(block, struct memblock, this);
-
-		m = calloc(1, sizeof(struct mapping));
-		if (m == NULL) {
-			pw_memblock_unref(block);
-			return NULL;
-		}
-		m->ptr = old->map->ptr;
-		m->block = b;
-		m->offset = old->map->offset;
-		m->size = old->map->size;
-		spa_list_append(&b->mappings, &m->link);
-		pw_log_debug("%p: mapping:%p block:%p offset:%u size:%u ref:%u",
-				pool, m, block, m->offset, m->size, block->ref);
-	} else {
-		block->ref--;
 	}
 
-	offset = SPA_PTRDIFF(data, old->map->ptr);
-
-	map = pw_memblock_map(block,
-			block_flags_to_mem(block->flags), offset, size, tag);
-	if (map == NULL)
+	/* The source view bounds both the pointer difference and the file sum. */
+	offset = source->this.offset + ((uintptr_t)data - (uintptr_t)source->this.ptr);
+	res = check_file_range(source->this.block, offset, size);
+	if (res < 0) {
+		errno = -res;
 		return NULL;
-
-	pw_log_debug("%p: from pool:%p block:%p id:%u data:%p size:%u ref:%d",
-			pool, other, block, block->id, data, size, block->ref);
-
+	}
+	block = pw_mempool_import_block(pool, source->this.block);
+	if (block == NULL)
+		return NULL;
+	map = memmap_new(SPA_CONTAINER_OF(block, struct memblock, this),
+			source->mapping, offset, size, tag);
+	pw_memblock_unref(block);
 	return map;
 }
 
@@ -970,8 +898,6 @@ void pw_memblock_free(struct pw_memblock *block)
 			pool, block, block->id, block->fd, block->ref);
 
 	block->ref++;
-	if (block->map)
-		block->ref++;
 
 	if (block->id != SPA_ID_INVALID)
 		pw_map_remove(&impl->map, block->id);
@@ -990,9 +916,11 @@ void pw_memblock_free(struct pw_memblock *block)
 	spa_list_consume(mm, &b->memmaps, link)
 		pw_memmap_free(&mm->this);
 
+	/* Forced destruction can leave views in another pool. The last
+	 * such view will unmap the region without touching this block. */
 	spa_list_consume(m, &b->mappings, link) {
-		pw_log_warn("%p: stray mapping:%p", pool, m);
-		mapping_free(m);
+		spa_list_remove(&m->link);
+		m->block = NULL;
 	}
 
 	if (block->fd != -1 && !(block->flags & PW_MEMBLOCK_FLAG_DONT_CLOSE)) {
@@ -1010,20 +938,8 @@ void pw_memblock_free(struct pw_memblock *block)
 SPA_EXPORT
 struct pw_memblock * pw_mempool_find_ptr(struct pw_mempool *pool, const void *ptr)
 {
-	struct mempool *impl = SPA_CONTAINER_OF(pool, struct mempool, this);
-	struct memblock *b;
-	struct mapping *m;
-
-	spa_list_for_each(b, &impl->blocks, link) {
-		spa_list_for_each(m, &b->mappings, link) {
-			if (ptr >= m->ptr && ptr < SPA_PTROFF(m->ptr, m->size, void)) {
-				pw_log_debug("%p: block:%p id:%u for %p", pool,
-						b, b->this.id, ptr);
-				return &b->this;
-			}
-		}
-	}
-	return NULL;
+	struct memmap *mm = mempool_find_view(pool, ptr, 1);
+	return mm ? mm->this.block : NULL;
 }
 
 SPA_EXPORT

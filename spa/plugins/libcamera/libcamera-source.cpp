@@ -1826,8 +1826,8 @@ next:
 			SPA_TYPE_OBJECT_ParamBuffers, id,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(port->current_format->n_buffers),
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(port->current_format->n_planes),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_Int(port->current_format->frame_size),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(port->current_format->stride));
+			SPA_PARAM_BUFFERS_size,    SPA_POD_Long((int64_t)port->current_format->frame_size),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Long((int64_t)port->current_format->stride));
 		break;
 	}
 	case SPA_PARAM_Meta:

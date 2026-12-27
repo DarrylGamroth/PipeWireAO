@@ -3,18 +3,22 @@
 /* SPDX-License-Identifier: MIT */
 
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <spa/pod/builder.h>
 #include <spa/pod/parser.h>
 #include <spa/utils/result.h>
 
 #include <pipewire/impl.h>
+#include "pipewire/private.h"
 
 #include <pipewire/extensions/protocol-native.h>
 #include <pipewire/extensions/client-node.h>
 
 #define MAX_DICT	1024
-#define MAX_PARAMS	4096
+#define MAX_CLIENT_PARAMS	4096
 #define MAX_PARAM_INFO	128
 #define MAX_BUFFERS	64
 #define MAX_METAS	64u
@@ -22,6 +26,69 @@
 
 PW_LOG_TOPIC_EXTERN(mod_topic);
 #define PW_LOG_TOPIC_DEFAULT mod_topic
+
+/* Byte fields use signed Long on the wire. Check the end as well as
+ * both operands before converting to native offsets or pointer differences. */
+static bool valid_range(uint64_t offset, uint64_t size)
+{
+	return offset <= INT64_MAX && size <= INT64_MAX - offset;
+}
+
+static bool valid_io(uint32_t id, uint64_t offset, uint64_t size)
+{
+	return id == SPA_ID_INVALID ? offset == 0 && size == 0 :
+		valid_range(offset, size) && size > 0 && size <= UINT32_MAX;
+}
+
+static bool valid_activation(uint32_t id, uint64_t offset, uint64_t size)
+{
+	return id != SPA_ID_INVALID && valid_range(offset, size) &&
+		offset % _Alignof(struct pw_node_activation) == 0 &&
+		size == sizeof(struct pw_node_activation);
+}
+
+static bool valid_buffer(const struct pw_client_node_buffer *b, uint32_t flags)
+{
+	const struct spa_buffer *buf = b->buffer;
+	uint64_t prefix = (uint64_t)buf->n_datas * sizeof(struct spa_chunk);
+	uint32_t j;
+
+	if (buf->n_metas > MAX_METAS || buf->n_datas > MAX_DATAS ||
+	    b->mem_id == SPA_ID_INVALID || !valid_range(b->offset, b->size) ||
+	    b->offset % _Alignof(struct spa_chunk) || b->size == 0)
+		return false;
+	for (j = 0; j < buf->n_metas; j++)
+		prefix += SPA_ROUND_UP_N((uint64_t)buf->metas[j].size, 8);
+	if (prefix > b->size)
+		return false;
+
+	for (j = 0; j < buf->n_datas; j++) {
+		const struct spa_data *d = &buf->datas[j];
+		uint64_t ref = (uintptr_t)d->data;
+
+		if (!valid_range(d->mapoffset, d->maxsize))
+			return false;
+		if (flags & SPA_NODE_BUFFERS_FLAG_ALLOC) {
+			/* Type is a bitmask. There is no backing plane yet. */
+			if (ref != SPA_ID_INVALID)
+				return false;
+		} else if (d->type == SPA_DATA_MemId) {
+			if (ref >= SPA_ID_INVALID)
+				return false;
+		} else if (d->type == SPA_DATA_MemPtr) {
+			if (ref < prefix || ref > b->size || d->maxsize > b->size - ref)
+				return false;
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool fd_type(uint32_t type)
+{
+	return type == SPA_DATA_MemFd || type == SPA_DATA_DmaBuf || type == SPA_DATA_SyncObj;
+}
 
 static inline void push_item(struct spa_pod_builder *b, const struct spa_dict_item *item)
 {
@@ -94,7 +161,7 @@ do {											\
 		return -EINVAL;								\
 	params = NULL;									\
 	if (n_params > 0) {								\
-		if (n_params > MAX_PARAMS)						\
+		if (n_params > MAX_CLIENT_PARAMS)						\
 			return -ENOSPC;							\
 		params = alloca(n_params * sizeof(struct spa_pod *));			\
 		for (i = 0; i < n_params; i++) {					\
@@ -324,6 +391,20 @@ client_node_marshal_port_buffers(void *object,
 	struct spa_pod_frame f[2];
 	uint32_t i, j;
 
+	if (n_buffers > MAX_BUFFERS)
+		return -ENOSPC;
+	for (i = 0; i < n_buffers; i++) {
+		struct spa_buffer *buf = buffers[i];
+		if (buf->n_datas > MAX_DATAS)
+			return -ENOSPC;
+		for (j = 0; j < buf->n_datas; j++) {
+			struct spa_data *d = &buf->datas[j];
+			if (!fd_type(d->type) || d->fd < 0 || d->fd > INT_MAX ||
+			    !valid_range(d->mapoffset, d->maxsize))
+				return -EINVAL;
+		}
+	}
+
 	b = pw_protocol_native_begin_proxy(proxy, PW_CLIENT_NODE_METHOD_PORT_BUFFERS, NULL);
 
 	spa_pod_builder_push_struct(b, &f[0]);
@@ -345,8 +426,8 @@ client_node_marshal_port_buffers(void *object,
 					SPA_POD_Id(d->type),
 					SPA_POD_Fd(pw_protocol_native_add_proxy_fd(proxy, d->fd)),
 					SPA_POD_Int(d->flags),
-					SPA_POD_Int(d->mapoffset),
-					SPA_POD_Int(d->maxsize), NULL);
+					SPA_POD_Long((int64_t)d->mapoffset),
+					SPA_POD_Long((int64_t)d->maxsize), NULL);
 		}
 	}
 	spa_pod_builder_pop(b, &f[0]);
@@ -358,7 +439,8 @@ static int client_node_demarshal_transport(void *data, const struct pw_protocol_
 {
 	struct pw_proxy *proxy = data;
 	struct spa_pod_parser prs;
-	uint32_t mem_id, offset, sz;
+	uint32_t mem_id;
+	int64_t offset, sz;
 	int64_t ridx, widx;
 	int readfd, writefd;
 
@@ -367,8 +449,10 @@ static int client_node_demarshal_transport(void *data, const struct pw_protocol_
 			SPA_POD_Fd(&ridx),
 			SPA_POD_Fd(&widx),
 			SPA_POD_Int(&mem_id),
-			SPA_POD_Int(&offset),
-			SPA_POD_Int(&sz)) < 0)
+			SPA_POD_Long(&offset),
+			SPA_POD_Long(&sz)) < 0 ||
+	    !valid_activation(mem_id, offset, sz) ||
+	    ridx < 0 || ridx >= msg->n_fds || widx < 0 || widx >= msg->n_fds)
 		return -EINVAL;
 
 	readfd = pw_protocol_native_get_proxy_fd(proxy, ridx);
@@ -503,7 +587,8 @@ static int client_node_demarshal_port_use_buffers(void *data, const struct pw_pr
 	struct pw_proxy *proxy = data;
 	struct spa_pod_parser prs;
 	struct spa_pod_frame f;
-	uint32_t direction, port_id, mix_id, flags, n_buffers, data_id;
+	uint32_t direction, port_id, mix_id, flags, n_buffers;
+	int64_t data_id, offset, size;
 	struct pw_client_node_buffer *buffers;
 	uint32_t i, j;
 
@@ -526,11 +611,13 @@ static int client_node_demarshal_port_use_buffers(void *data, const struct pw_pr
 
 		if (spa_pod_parser_get(&prs,
 				      SPA_POD_Int(&buffers[i].mem_id),
-				      SPA_POD_Int(&buffers[i].offset),
-				      SPA_POD_Int(&buffers[i].size),
+				      SPA_POD_Long(&offset),
+				      SPA_POD_Long(&size),
 				      SPA_POD_Int(&buf->n_metas), NULL) < 0)
 			return -EINVAL;
 
+		buffers[i].offset = offset;
+		buffers[i].size = size;
 		if (buf->n_metas > MAX_METAS)
 			return -ENOSPC;
 
@@ -555,19 +642,25 @@ static int client_node_demarshal_port_use_buffers(void *data, const struct pw_pr
 		buf->datas = alloca(sizeof(struct spa_data) * buf->n_datas);
 		for (j = 0; j < buf->n_datas; j++) {
 			struct spa_data *d = &buf->datas[j];
+			int64_t mapoffset, maxsize;
 
 			if (spa_pod_parser_get(&prs,
 					      SPA_POD_Id(&d->type),
-					      SPA_POD_Int(&data_id),
+					      SPA_POD_Long(&data_id),
 					      SPA_POD_Int(&d->flags),
-					      SPA_POD_Int(&d->mapoffset),
-					      SPA_POD_Int(&d->maxsize), NULL) < 0)
+					      SPA_POD_Long(&mapoffset),
+					      SPA_POD_Long(&maxsize), NULL) < 0 ||
+			    !valid_range(mapoffset, maxsize) || data_id < 0 || (uint64_t)data_id > UINTPTR_MAX)
 				return -EINVAL;
+			d->mapoffset = (uint64_t)mapoffset;
+			d->maxsize = (uint64_t)maxsize;
 
 			d->fd = -1;
-			d->data = SPA_UINT32_TO_PTR(data_id);
+			d->data = (void *)(uintptr_t)data_id;
 			d->chunk = NULL;
 		}
+		if (!valid_buffer(&buffers[i], flags))
+			return -EINVAL;
 	}
 	pw_proxy_notify(proxy, struct pw_client_node_events, port_use_buffers, 0,
 									  direction,
@@ -582,7 +675,8 @@ static int client_node_demarshal_port_set_io(void *data, const struct pw_protoco
 {
 	struct pw_proxy *proxy = data;
 	struct spa_pod_parser prs;
-	uint32_t direction, port_id, mix_id, id, memid, off, sz;
+	uint32_t direction, port_id, mix_id, id, memid;
+	int64_t off, sz;
 
 	spa_pod_parser_init(&prs, msg->data, msg->size);
 	if (spa_pod_parser_get_struct(&prs,
@@ -591,8 +685,9 @@ static int client_node_demarshal_port_set_io(void *data, const struct pw_protoco
 			SPA_POD_Int(&mix_id),
 			SPA_POD_Id(&id),
 			SPA_POD_Int(&memid),
-			SPA_POD_Int(&off),
-			SPA_POD_Int(&sz)) < 0)
+			SPA_POD_Long(&off),
+			SPA_POD_Long(&sz)) < 0 ||
+	    !valid_io(memid, off, sz))
 		return -EINVAL;
 
 	pw_proxy_notify(proxy, struct pw_client_node_events, port_set_io, 0,
@@ -606,7 +701,8 @@ static int client_node_demarshal_set_activation(void *data, const struct pw_prot
 {
 	struct pw_proxy *proxy = data;
 	struct spa_pod_parser prs;
-	uint32_t node_id, memid, off, sz;
+	uint32_t node_id, memid;
+	int64_t off, sz;
 	int64_t sigidx;
 	int signalfd;
 
@@ -615,8 +711,11 @@ static int client_node_demarshal_set_activation(void *data, const struct pw_prot
 			SPA_POD_Int(&node_id),
 			SPA_POD_Fd(&sigidx),
 			SPA_POD_Int(&memid),
-			SPA_POD_Int(&off),
-			SPA_POD_Int(&sz)) < 0)
+			SPA_POD_Long(&off),
+			SPA_POD_Long(&sz)) < 0 ||
+	    !(memid == SPA_ID_INVALID ? valid_io(memid, off, sz) :
+			valid_activation(memid, off, sz)) ||
+	    (memid != SPA_ID_INVALID && (sigidx < 0 || sigidx >= msg->n_fds)))
 		return -EINVAL;
 
 	signalfd = pw_protocol_native_get_proxy_fd(proxy, sigidx);
@@ -658,14 +757,16 @@ static int client_node_demarshal_set_io(void *data, const struct pw_protocol_nat
 {
 	struct pw_proxy *proxy = data;
 	struct spa_pod_parser prs;
-	uint32_t id, memid, off, sz;
+	uint32_t id, memid;
+	int64_t off, sz;
 
 	spa_pod_parser_init(&prs, msg->data, msg->size);
 	if (spa_pod_parser_get_struct(&prs,
 			SPA_POD_Id(&id),
 			SPA_POD_Int(&memid),
-			SPA_POD_Int(&off),
-			SPA_POD_Int(&sz)) < 0)
+			SPA_POD_Long(&off),
+			SPA_POD_Long(&sz)) < 0 ||
+	    !valid_io(memid, off, sz))
 		return -EINVAL;
 
 	pw_proxy_notify(proxy, struct pw_client_node_events, set_io, 0,
@@ -674,11 +775,14 @@ static int client_node_demarshal_set_io(void *data, const struct pw_protocol_nat
 }
 
 static int client_node_marshal_transport(void *data, int readfd, int writefd,
-		uint32_t mem_id, uint32_t offset, uint32_t size)
+		uint32_t mem_id, uint64_t offset, uint64_t size)
 {
 	struct pw_protocol_native_message *msg;
 	struct pw_resource *resource = data;
 	struct spa_pod_builder *b;
+
+	if (!valid_activation(mem_id, offset, size))
+		return -EINVAL;
 
 	b = pw_protocol_native_begin_resource(resource, PW_CLIENT_NODE_EVENT_TRANSPORT, &msg);
 
@@ -686,8 +790,8 @@ static int client_node_marshal_transport(void *data, int readfd, int writefd,
 			       SPA_POD_Fd(pw_protocol_native_add_resource_fd(resource, readfd)),
 			       SPA_POD_Fd(pw_protocol_native_add_resource_fd(resource, writefd)),
 			       SPA_POD_Int(mem_id),
-			       SPA_POD_Int(offset),
-			       SPA_POD_Int(size));
+			       SPA_POD_Long((int64_t)offset),
+			       SPA_POD_Long((int64_t)size));
 
 	return pw_protocol_native_end_resource(resource, b);
 }
@@ -809,6 +913,12 @@ client_node_marshal_port_use_buffers(void *data,
 	struct spa_pod_frame f;
 	uint32_t i, j;
 
+	if (n_buffers > MAX_BUFFERS)
+		return -ENOSPC;
+	for (i = 0; i < n_buffers; i++)
+		if (!valid_buffer(&buffers[i], flags))
+			return -EINVAL;
+
 	b = pw_protocol_native_begin_resource(resource, PW_CLIENT_NODE_EVENT_PORT_USE_BUFFERS, NULL);
 
 	spa_pod_builder_push_struct(b, &f);
@@ -824,8 +934,8 @@ client_node_marshal_port_use_buffers(void *data,
 
 		spa_pod_builder_add(b,
 				    SPA_POD_Int(buffers[i].mem_id),
-				    SPA_POD_Int(buffers[i].offset),
-				    SPA_POD_Int(buffers[i].size),
+				    SPA_POD_Long((int64_t)buffers[i].offset),
+				    SPA_POD_Long((int64_t)buffers[i].size),
 				    SPA_POD_Int(buf->n_metas), NULL);
 
 		for (j = 0; j < buf->n_metas; j++) {
@@ -840,10 +950,10 @@ client_node_marshal_port_use_buffers(void *data,
 			struct spa_data *d = &buf->datas[j];
 			spa_pod_builder_add(b,
 					    SPA_POD_Id(d->type),
-					    SPA_POD_Int(SPA_PTR_TO_UINT32(d->data)),
+					    SPA_POD_Long((int64_t)(uintptr_t)d->data),
 					    SPA_POD_Int(d->flags),
-					    SPA_POD_Int(d->mapoffset),
-					    SPA_POD_Int(d->maxsize), NULL);
+					    SPA_POD_Long((int64_t)d->mapoffset),
+					    SPA_POD_Long((int64_t)d->maxsize), NULL);
 		}
 	}
 	spa_pod_builder_pop(b, &f);
@@ -858,11 +968,14 @@ client_node_marshal_port_set_io(void *data,
 				uint32_t mix_id,
 				uint32_t id,
 				uint32_t memid,
-				uint32_t offset,
-				uint32_t size)
+				uint64_t offset,
+				uint64_t size)
 {
 	struct pw_resource *resource = data;
 	struct spa_pod_builder *b;
+
+	if (!valid_io(memid, offset, size))
+		return -EINVAL;
 
 	b = pw_protocol_native_begin_resource(resource, PW_CLIENT_NODE_EVENT_PORT_SET_IO, NULL);
 
@@ -872,8 +985,8 @@ client_node_marshal_port_set_io(void *data,
 			       SPA_POD_Int(mix_id),
 			       SPA_POD_Id(id),
 			       SPA_POD_Int(memid),
-			       SPA_POD_Int(offset),
-			       SPA_POD_Int(size));
+			       SPA_POD_Long((int64_t)offset),
+			       SPA_POD_Long((int64_t)size));
 
 	return pw_protocol_native_end_resource(resource, b);
 }
@@ -883,12 +996,16 @@ client_node_marshal_set_activation(void *data,
 				uint32_t node_id,
 				int signalfd,
 				uint32_t memid,
-				uint32_t offset,
-				uint32_t size)
+				uint64_t offset,
+				uint64_t size)
 {
 	struct pw_protocol_native_message *msg;
 	struct pw_resource *resource = data;
 	struct spa_pod_builder *b;
+
+	if (!(memid == SPA_ID_INVALID ? valid_io(memid, offset, size) :
+			valid_activation(memid, offset, size)))
+		return -EINVAL;
 
 	b = pw_protocol_native_begin_resource(resource, PW_CLIENT_NODE_EVENT_SET_ACTIVATION, &msg);
 
@@ -896,8 +1013,8 @@ client_node_marshal_set_activation(void *data,
 			       SPA_POD_Int(node_id),
 			       SPA_POD_Fd(pw_protocol_native_add_resource_fd(resource, signalfd)),
 			       SPA_POD_Int(memid),
-			       SPA_POD_Int(offset),
-			       SPA_POD_Int(size));
+			       SPA_POD_Long((int64_t)offset),
+			       SPA_POD_Long((int64_t)size));
 
 	return pw_protocol_native_end_resource(resource, b);
 }
@@ -906,18 +1023,21 @@ static int
 client_node_marshal_set_io(void *data,
 			   uint32_t id,
 			   uint32_t memid,
-			   uint32_t offset,
-			   uint32_t size)
+			   uint64_t offset,
+			   uint64_t size)
 {
 	struct pw_resource *resource = data;
 	struct spa_pod_builder *b;
+
+	if (!valid_io(memid, offset, size))
+		return -EINVAL;
 
 	b = pw_protocol_native_begin_resource(resource, PW_CLIENT_NODE_EVENT_SET_IO, NULL);
 	spa_pod_builder_add_struct(b,
 			       SPA_POD_Id(id),
 			       SPA_POD_Int(memid),
-			       SPA_POD_Int(offset),
-			       SPA_POD_Int(size));
+			       SPA_POD_Long((int64_t)offset),
+			       SPA_POD_Long((int64_t)size));
 	return pw_protocol_native_end_resource(resource, b);
 }
 
@@ -1110,7 +1230,17 @@ static int client_node_demarshal_event_method(void *object, const struct pw_prot
 	return 0;
 }
 
-static int client_node_demarshal_port_buffers(void *object, const struct pw_protocol_native_message *msg)
+static bool valid_fd_range(int fd, uint32_t type, uint64_t offset, uint64_t size)
+{
+	struct stat sb;
+	if (fd < 0 || !fd_type(type) || !valid_range(offset, size))
+		return false;
+	/* A non-file device need not report a meaningful length. */
+	return type != SPA_DATA_MemFd || (fstat(fd, &sb) == 0 && sb.st_size >= 0 &&
+			offset + size <= (uint64_t)sb.st_size);
+}
+
+static int parse_port_buffers(void *object, const struct pw_protocol_native_message *msg)
 {
 	struct pw_resource *resource = object;
 	struct spa_pod_parser prs;
@@ -1146,16 +1276,47 @@ static int client_node_demarshal_port_buffers(void *object, const struct pw_prot
 		buf->datas = alloca(sizeof(struct spa_data) * buf->n_datas);
 		for (j = 0; j < buf->n_datas; j++) {
 			struct spa_data *d = &buf->datas[j];
+			int64_t mapoffset, maxsize;
 
 			if (spa_pod_parser_get(&prs,
 					      SPA_POD_Id(&d->type),
 					      SPA_POD_Fd(&data_fd),
 					      SPA_POD_Int(&d->flags),
-					      SPA_POD_Int(&d->mapoffset),
-					      SPA_POD_Int(&d->maxsize), NULL) < 0)
+					      SPA_POD_Long(&mapoffset),
+					      SPA_POD_Long(&maxsize), NULL) < 0 ||
+			    data_fd < 0 || data_fd >= msg->n_fds ||
+			    !valid_fd_range(msg->fds[data_fd], d->type, mapoffset, maxsize))
 				return -EINVAL;
+			d->mapoffset = (uint64_t)mapoffset;
+			d->maxsize = (uint64_t)maxsize;
 
-			d->fd = pw_protocol_native_get_resource_fd(resource, data_fd);
+			d->data = NULL;
+			d->chunk = NULL;
+			d->fd = data_fd;
+		}
+	}
+
+	/* The native broker coalesces repeated descriptors. Give each plane
+	 * independent ownership. Transfer the original on its last use. */
+	uint32_t *refs = alloca(sizeof(*refs) * msg->n_fds);
+	memset(refs, 0, sizeof(*refs) * msg->n_fds);
+	for (i = 0; i < n_buffers; i++)
+		for (j = 0; j < buffers[i]->n_datas; j++)
+			refs[buffers[i]->datas[j].fd]++;
+
+	for (i = 0; i < n_buffers; i++) {
+		for (j = 0; j < buffers[i]->n_datas; j++) {
+			struct spa_data *d = &buffers[i]->datas[j];
+			uint32_t index = (uint32_t)d->fd;
+			d->fd = --refs[index] == 0 ? spa_steal_fd(msg->fds[index]) :
+				fcntl(msg->fds[index], F_DUPFD_CLOEXEC, 0);
+			if (d->fd < 0) {
+				int res = -errno;
+				for (uint32_t x = 0; x <= i; x++)
+					for (uint32_t y = 0; y < (x == i ? j : buffers[x]->n_datas); y++)
+						close(buffers[x]->datas[y].fd);
+				return res;
+			}
 		}
 	}
 
@@ -1163,6 +1324,16 @@ static int client_node_demarshal_port_buffers(void *object, const struct pw_prot
 			direction, port_id, mix_id, n_buffers, buffers);
 
 	return 0;
+}
+
+static int client_node_demarshal_port_buffers(void *object, const struct pw_protocol_native_message *msg)
+{
+	int res = parse_port_buffers(object, msg);
+	/* Close unreferenced rights, including all rights on a parse failure. */
+	for (uint32_t i = 0; i < msg->n_fds; i++)
+		if (msg->fds[i] >= 0)
+			close(spa_steal_fd(msg->fds[i]));
+	return res;
 }
 
 static const struct pw_client_node_methods pw_protocol_native_client_node_method_marshal = {

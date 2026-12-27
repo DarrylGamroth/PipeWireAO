@@ -5,7 +5,9 @@
 #ifndef SPA_BUFFER_ALLOC_H
 #define SPA_BUFFER_ALLOC_H
 
+#include <errno.h>
 #include <spa/buffer/buffer.h>
+#include <spa/utils/overflow.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,11 +40,11 @@ struct spa_buffer_alloc_info {
 	struct spa_meta *metas;
 	struct spa_data *datas;
 	uint32_t *data_aligns;
-	size_t skel_size;	/**< size of the struct spa_buffer and inlined meta/chunk/data */
-	size_t meta_size;	/**< size of the meta if not inlined */
-	size_t chunk_size;	/**< size of the chunk if not inlined */
-	size_t data_size;	/**< size of the data if not inlined */
-	size_t mem_size;	/**< size of the total memory if not inlined */
+	uint64_t skel_size;	/**< size of the struct spa_buffer and inlined meta/chunk/data */
+	uint64_t meta_size;	/**< padded metadata bytes */
+	uint64_t chunk_size;	/**< chunk array bytes */
+	uint64_t data_size;	/**< plane bytes including inter-plane padding */
+	uint64_t mem_size;	/**< size of the total memory if not inlined */
 };
 
 /**
@@ -56,31 +58,38 @@ struct spa_buffer_alloc_info {
  * calculated.
  *
  * The flags member in \a info should be configured before calling this
- * functions.
+ * function. Keep the inputs and flags stable through layout.
  *
  * \param info the information to fill
  * \param n_metas the number of metadatas for the buffer
  * \param metas an array of metadata items
  * \param n_datas the number of datas for the buffer
  * \param datas an array of \a n_datas items
- * \param data_aligns \a n_datas alignments
- * \return 0 on success.
- * */
+ * \param data_aligns \a n_datas nonzero power-of-two alignments
+ * \return 0 on success, -EINVAL for invalid arguments, or -EOVERFLOW for
+ * a layout that cannot be addressed locally. On error, info is unchanged.
+ */
 SPA_API_BUFFER_ALLOC int spa_buffer_alloc_fill_info(struct spa_buffer_alloc_info *info,
 					     uint32_t n_metas, struct spa_meta metas[],
 					     uint32_t n_datas, struct spa_data datas[],
 					     uint32_t data_aligns[])
 {
-	size_t size, *target;
+	struct spa_buffer_alloc_info layout;
+	uint64_t size, start, *target;
 	uint32_t i;
 
-	info->n_metas = n_metas;
-	info->metas = metas;
-	info->n_datas = n_datas;
-	info->datas = datas;
-	info->data_aligns = data_aligns;
-	info->max_align = 16;
-	info->mem_size = 0;
+	if (info == NULL || (n_metas && metas == NULL) ||
+	    (n_datas && (datas == NULL || data_aligns == NULL)))
+		return -EINVAL;
+
+	layout.flags = info->flags;
+	layout.n_metas = n_metas;
+	layout.metas = metas;
+	layout.n_datas = n_datas;
+	layout.datas = datas;
+	layout.data_aligns = data_aligns;
+	layout.max_align = 16;
+	layout.mem_size = 0;
 	/*
 	 * The buffer skeleton is placed in memory like below and can
 	 * be accessed as a regular structure.
@@ -101,9 +110,9 @@ SPA_API_BUFFER_ALLOC int spa_buffer_alloc_fill_info(struct spa_buffer_alloc_info
 	 *  |+->| struct spa_data              |
 	 *  |   |   uint32_t type              | memory type
 	 *  |   |   uint32_t flags             |
-	 *  |   |   int fd                     | fd of shared memory block
-	 *  |   |   uint32_t mapoffset         | offset in shared memory of data
-	 *  |   |   uint32_t maxsize           | size of data block
+	 *  |   |   int64_t fd                 | fd of shared memory block
+	 *  |   |   uint64_t mapoffset         | offset in shared memory of data
+	 *  |   |   uint64_t maxsize           | size of data block
 	 *  | +-|   void *data                 | pointer to data
 	 *  |+|-|   struct spa_chunk *chunk    | pointer to chunk
 	 *  ||| | ... <n_datas>                | more spa_data follow
@@ -119,56 +128,107 @@ SPA_API_BUFFER_ALLOC int spa_buffer_alloc_fill_info(struct spa_buffer_alloc_info
 	 *   || | ... <n_metas>                |
 	 *   || +------------------------------+
 	 *   +->| struct spa_chunk             | memory for n_datas chunks
-	 *    | |   uint32_t offset            |
-	 *    | |   uint32_t size              |
-	 *    | |   int32_t stride             |
+	 *    | |   uint64_t offset            |
+	 *    | |   uint64_t size              |
+	 *    | |   int64_t stride             |
 	 *    | |   int32_t flags              |
+	 *    | |   uint32_t reserved          |
 	 *    | | ... <n_datas> chunks         |
 	 *    | +------------------------------+
 	 *    +>| data                         | memory for n_datas data, aligned
 	 *      | ... <n_datas> blocks         | according to alignments
 	 *      +==============================+
 	 */
-	info->skel_size = sizeof(struct spa_buffer);
-        info->skel_size += n_metas * sizeof(struct spa_meta);
-        info->skel_size += n_datas * sizeof(struct spa_data);
-
-	for (i = 0, size = 0; i < n_metas; i++)
-		size += SPA_ROUND_UP_N(metas[i].size, 8);
-	info->meta_size = size;
-
-	if (SPA_FLAG_IS_SET(info->flags, SPA_BUFFER_ALLOC_FLAG_INLINE_META))
-		target = &info->skel_size;
-	else
-		target = &info->mem_size;
-	*target += info->meta_size;
-
-	info->chunk_size = n_datas * sizeof(struct spa_chunk);
-	if (SPA_FLAG_IS_SET(info->flags, SPA_BUFFER_ALLOC_FLAG_INLINE_CHUNK))
-		target = &info->skel_size;
-	else
-	        target = &info->mem_size;
-	*target += info->chunk_size;
-
-	for (i = 0, size = 0; i < n_datas; i++) {
-		int64_t align = data_aligns[i];
-		info->max_align = SPA_MAX(info->max_align, data_aligns[i]);
-		size = SPA_ROUND_UP_N(size, align);
-		size += datas[i].maxsize;
+	/* Counts are uint32_t. Widen before multiplying by the fixed record sizes. */
+	layout.skel_size = sizeof(struct spa_buffer) +
+		(uint64_t)n_metas * sizeof(struct spa_meta) +
+		(uint64_t)n_datas * sizeof(struct spa_data);
+	layout.meta_size = 0;
+	for (i = 0; i < n_metas; i++) {
+		size = SPA_ROUND_UP_N((uint64_t)metas[i].size, 8);
+		if (spa_overflow_add(layout.meta_size, size, &layout.meta_size))
+			return -EOVERFLOW;
 	}
-	info->data_size = size;
+	target = SPA_FLAG_IS_SET(layout.flags, SPA_BUFFER_ALLOC_FLAG_INLINE_META)
+		? &layout.skel_size : &layout.mem_size;
+	if (spa_overflow_add(*target, layout.meta_size, target))
+		return -EOVERFLOW;
 
-	if (!SPA_FLAG_IS_SET(info->flags, SPA_BUFFER_ALLOC_FLAG_NO_DATA) &&
-	    SPA_FLAG_IS_SET(info->flags, SPA_BUFFER_ALLOC_FLAG_INLINE_DATA))
-		target = &info->skel_size;
-	else
-		target = &info->mem_size;
+	layout.chunk_size = (uint64_t)n_datas * sizeof(struct spa_chunk);
+	target = SPA_FLAG_IS_SET(layout.flags, SPA_BUFFER_ALLOC_FLAG_INLINE_CHUNK)
+		? &layout.skel_size : &layout.mem_size;
+	if (spa_overflow_add(*target, layout.chunk_size, target) ||
+	    layout.skel_size > PTRDIFF_MAX || layout.mem_size > PTRDIFF_MAX)
+		return -EOVERFLOW;
 
-	*target = SPA_ROUND_UP_N(*target, n_datas ? data_aligns[0] : 1);
-	*target += info->data_size;
-	*target = SPA_ROUND_UP_N(*target, info->max_align);
+	/* Align each plane from the actual prefix. A later plane can require
+	 * stricter alignment than the first one. Both bases start aligned. */
+	target = SPA_FLAG_IS_SET(layout.flags, SPA_BUFFER_ALLOC_FLAG_INLINE_DATA)
+		? &layout.skel_size : &layout.mem_size;
+	start = *target;
+	for (i = 0; i < n_datas; i++) {
+		uint32_t align = data_aligns[i];
+		if (align == 0 || (align & (align - 1)) != 0)
+			return -EINVAL;
+		if (SPA_FLAG_IS_SET(layout.flags, SPA_BUFFER_ALLOC_FLAG_NO_DATA))
+			continue;
+		layout.max_align = SPA_MAX(layout.max_align, align);
+		/* Each incoming offset fits ptrdiff_t and align is at most 2^31. */
+		size = SPA_ROUND_UP_N(*target, align);
+		if (i == 0)
+			start = size;
+		if (size > PTRDIFF_MAX || datas[i].maxsize > PTRDIFF_MAX - size)
+			return -EOVERFLOW;
+		*target = size + datas[i].maxsize;
+	}
+	layout.data_size = *target - start;
+	*target = SPA_ROUND_UP_N(*target, layout.max_align);
+	if (*target > PTRDIFF_MAX)
+		return -EOVERFLOW;
 
+	*info = layout;
 	return 0;
+}
+
+/* Storage for the pointer table and aligned skeletons in one allocation. */
+static inline int spa_buffer_alloc_skeleton_size(const struct spa_buffer_alloc_info *info,
+		uint32_t n_buffers, size_t *bytes)
+{
+	size_t unit, total;
+
+	if (spa_overflow_add(info->skel_size, sizeof(struct spa_buffer *), &unit) ||
+	    spa_overflow_mul(unit, n_buffers, &total) ||
+	    spa_overflow_add(total, info->max_align - 1u, &total) || total > PTRDIFF_MAX)
+		return -EOVERFLOW;
+	*bytes = total;
+	return 0;
+}
+
+static inline int spa_buffer_alloc_check_span(const void *base, uint64_t stride,
+		uint32_t count, uint32_t align)
+{
+	size_t total;
+
+	if (spa_overflow_mul(stride, count, &total) || total > PTRDIFF_MAX ||
+	    total > UINTPTR_MAX - (uintptr_t)base)
+		return -EOVERFLOW;
+	if (total != 0 && (base == NULL || !SPA_IS_ALIGNED(base, align)))
+		return -EINVAL;
+	return 0;
+}
+
+static inline int spa_buffer_alloc_check_layout(const struct spa_buffer_alloc_info *info,
+		uint32_t count, void *skel_mem, void *data_mem)
+{
+	bool inlined = SPA_FLAG_IS_SET(info->flags, SPA_BUFFER_ALLOC_FLAG_INLINE_DATA);
+	int res;
+
+	res = spa_buffer_alloc_check_span(skel_mem, info->skel_size, count,
+			inlined ? info->max_align : 8);
+	if (res < 0)
+		return res;
+	return spa_buffer_alloc_check_span(data_mem, info->mem_size, count,
+			inlined ? 8 : info->max_align);
 }
 
 /**
@@ -185,7 +245,9 @@ SPA_API_BUFFER_ALLOC int spa_buffer_alloc_fill_info(struct spa_buffer_alloc_info
  * \param skel_mem memory to hold the struct \ref spa_buffer and the
  *  pointers to meta, chunk and memory.
  * \param data_mem memory to hold the meta, chunk and memory
- * \return a struct \ref spa_buffer in \a skel_mem
+ * Both regions must be at least 8-byte aligned. The region holding payload
+ * data must start at the negotiated max_align boundary.
+ * \return a struct \ref spa_buffer in \a skel_mem, or NULL with errno set
  */
 SPA_API_BUFFER_ALLOC struct spa_buffer *
 spa_buffer_alloc_layout(struct spa_buffer_alloc_info *info,
@@ -196,6 +258,12 @@ spa_buffer_alloc_layout(struct spa_buffer_alloc_info *info,
 	uint32_t i;
 	void **dp, *skel, *data;
 	struct spa_chunk *cp;
+	int res = spa_buffer_alloc_check_layout(info, 1, skel_mem, data_mem);
+
+	if (res < 0) {
+		errno = -res;
+		return NULL;
+	}
 
 	b->n_metas = info->n_metas;
 	b->metas = SPA_PTROFF(b, sizeof(struct spa_buffer), struct spa_meta);
@@ -214,7 +282,7 @@ spa_buffer_alloc_layout(struct spa_buffer_alloc_info *info,
 		struct spa_meta *m = &b->metas[i];
 		*m = info->metas[i];
 		m->data = *dp;
-		*dp = SPA_PTROFF(*dp, SPA_ROUND_UP_N(m->size, 8), void);
+		*dp = SPA_PTROFF(*dp, SPA_ROUND_UP_N((uint64_t)m->size, 8), void);
 	}
 
 	size = info->n_datas * sizeof(struct spa_chunk);
@@ -237,8 +305,9 @@ spa_buffer_alloc_layout(struct spa_buffer_alloc_info *info,
 
 		*d = info->datas[i];
 		d->chunk = &cp[i];
+		d->chunk->reserved = 0;
 		if (!SPA_FLAG_IS_SET(info->flags, SPA_BUFFER_ALLOC_FLAG_NO_DATA)) {
-			*dp = SPA_PTR_ALIGN(*dp, info->data_aligns[i], void);
+			*dp = (void *)SPA_ROUND_UP_N((uintptr_t)*dp, info->data_aligns[i]);
 			d->data = *dp;
 			*dp = SPA_PTROFF(*dp, d->maxsize, void);
 		}
@@ -262,7 +331,7 @@ spa_buffer_alloc_layout(struct spa_buffer_alloc_info *info,
  * \param skel_mem memory for the struct \ref spa_buffer
  * \param data_mem memory for the meta, chunk, memory of the buffer if not
  *		inlined in the skeleton.
- * \return 0 on success.
+ * \return 0 on success, -EINVAL for invalid storage, -EOVERFLOW on overflow.
  *
  */
 SPA_API_BUFFER_ALLOC int
@@ -271,11 +340,19 @@ spa_buffer_alloc_layout_array(struct spa_buffer_alloc_info *info,
 			      void *skel_mem, void *data_mem)
 {
 	uint32_t i;
+	int res;
+
+	if ((res = spa_buffer_alloc_check_span(buffers, sizeof(*buffers), n_buffers,
+				SPA_ALIGNOF(struct spa_buffer *))) < 0 ||
+	    (res = spa_buffer_alloc_check_layout(info, n_buffers, skel_mem, data_mem)) < 0)
+		return res;
 	for (i = 0; i < n_buffers; i++) {
 		buffers[i] = spa_buffer_alloc_layout(info, skel_mem, data_mem);
+		if (buffers[i] == NULL)
+			return -errno;
 		skel_mem = SPA_PTROFF(skel_mem, info->skel_size, void);
 		data_mem = SPA_PTROFF(data_mem, info->mem_size, void);
-        }
+	}
 	return 0;
 }
 
@@ -306,24 +383,29 @@ spa_buffer_alloc_array(uint32_t n_buffers, uint32_t flags,
 		       uint32_t n_datas, struct spa_data datas[],
 		       uint32_t data_aligns[])
 {
-
 	struct spa_buffer **buffers;
-	struct spa_buffer_alloc_info info = { flags | SPA_BUFFER_ALLOC_FLAG_INLINE_ALL,
-                                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	struct spa_buffer_alloc_info info;
+	size_t bytes;
 	void *skel;
+	int res;
 
-	spa_buffer_alloc_fill_info(&info, n_metas, metas, n_datas, datas, data_aligns);
-
-	buffers = (struct spa_buffer **)calloc(1, info.max_align +
-			n_buffers * (sizeof(struct spa_buffer *) + info.skel_size));
+	info.flags = flags | SPA_BUFFER_ALLOC_FLAG_INLINE_ALL;
+	if ((res = spa_buffer_alloc_fill_info(&info, n_metas, metas, n_datas, datas, data_aligns)) < 0 ||
+	    (res = spa_buffer_alloc_skeleton_size(&info, n_buffers, &bytes)) < 0) {
+		errno = -res;
+		return NULL;
+	}
+	buffers = (struct spa_buffer **)calloc(1, bytes);
 	if (buffers == NULL)
 		return NULL;
 
-	skel = SPA_PTROFF(buffers, sizeof(struct spa_buffer *) * n_buffers, void);
-	skel = SPA_PTR_ALIGN(skel, info.max_align, void);
-
-	spa_buffer_alloc_layout_array(&info, n_buffers, buffers, skel, NULL);
-
+	skel = SPA_PTR_ALIGN(buffers + n_buffers, info.max_align, void);
+	res = spa_buffer_alloc_layout_array(&info, n_buffers, buffers, skel, NULL);
+	if (res < 0) {
+		free(buffers);
+		errno = -res;
+		return NULL;
+	}
 	return buffers;
 }
 

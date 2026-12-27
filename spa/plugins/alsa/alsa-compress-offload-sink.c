@@ -1519,12 +1519,12 @@ next:
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(1, 1, MAX_BUFFERS),
 			/* blocks is set to 1 since we don't have planar data */
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Int(
-				this->configured_fragment_size * this->configured_num_fragments,
-				this->configured_fragment_size * this->configured_num_fragments,
-				this->max_fragment_size * this->max_num_fragments),
+			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Long(
+				(int64_t)this->configured_fragment_size * this->configured_num_fragments,
+				(int64_t)this->configured_fragment_size * this->configured_num_fragments,
+				(int64_t)this->max_fragment_size * this->max_num_fragments),
 			/* "stride" has no meaning when dealing with compressed data */
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(0));
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Long(INT64_C(0)));
 		break;
 
 	default:

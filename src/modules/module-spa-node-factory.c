@@ -19,7 +19,7 @@
  *
  * Provide a factory to create SPA nodes.
  */
-#define NAME "spa-node-factory"
+#define NAME PW_SPA_NODE_FACTORY
 
 PW_LOG_TOPIC_STATIC(mod_topic, "mod." NAME);
 #define PW_LOG_TOPIC_DEFAULT mod_topic
@@ -346,7 +346,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	PW_LOG_TOPIC_INIT(mod_topic);
 
 	factory = pw_context_create_factory(context,
-				 "spa-node-factory",
+				 PW_SPA_NODE_FACTORY,
 				 PW_TYPE_INTERFACE_Node,
 				 PW_VERSION_NODE,
 				 NULL,

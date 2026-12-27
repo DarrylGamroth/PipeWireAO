@@ -5,6 +5,7 @@
 #ifndef PIPEWIRE_MEM_H
 #define PIPEWIRE_MEM_H
 
+#include <sys/types.h>
 #include <spa/utils/overflow.h>
 #include <pipewire/properties.h>
 
@@ -49,8 +50,7 @@ enum pw_memmap_flags {
 	PW_MEMMAP_FLAG_NONE =		0,
 	PW_MEMMAP_FLAG_READ =		(1 << 0),	/**< map in read mode */
 	PW_MEMMAP_FLAG_WRITE =		(1 << 1),	/**< map in write mode */
-	PW_MEMMAP_FLAG_TWICE =		(1 << 2),	/**< map the same area twice after each other,
-							  *  creating a circular ringbuffer */
+	PW_MEMMAP_FLAG_TWICE =		(1 << 2),	/**< reserved for double mapping, returns ENOTSUP */
 	PW_MEMMAP_FLAG_PRIVATE =	(1 << 3),	/**< writes will be private */
 	PW_MEMMAP_FLAG_LOCKED =		(1 << 4),	/**< lock the memory into RAM */
 	PW_MEMMAP_FLAG_READWRITE = PW_MEMMAP_FLAG_READ | PW_MEMMAP_FLAG_WRITE,
@@ -74,7 +74,7 @@ struct pw_memblock {
 	uint32_t flags;			/**< flags for the memory block on of enum pw_memblock_flags */
 	uint32_t type;			/**< type of the fd, one of enum spa_data_type */
 	int fd;				/**< fd */
-	uint32_t size;			/**< size of memory */
+	uint64_t size;			/**< backing bytes, zero if unknown */
 	uint32_t page_size;		/**< actual backing page size */
 	struct pw_memmap *map;		/**< optional map when PW_MEMBLOCK_FLAG_MAP was given */
 };
@@ -84,8 +84,8 @@ struct pw_memmap {
 	struct pw_memblock *block;	/**< owner memblock */
 	void *ptr;			/**< mapped pointer */
 	uint32_t flags;			/**< flags for the mapping on of enum pw_memmap_flags */
-	uint32_t offset;		/**< offset in memblock */
-	uint32_t size;			/**< size in memblock */
+	uint64_t offset;		/**< offset in memblock */
+	uint64_t size;			/**< size in memblock */
 	uint32_t tag[5];		/**< user tag */
 };
 
@@ -121,7 +121,7 @@ void pw_mempool_destroy(struct pw_mempool *pool);
 
 /** Allocate a memory block from the pool */
 struct pw_memblock * pw_mempool_alloc(struct pw_mempool *pool,
-		enum pw_memblock_flags flags, uint32_t type, size_t size);
+		enum pw_memblock_flags flags, uint32_t type, uint64_t size);
 
 /** Import a block from another pool */
 struct pw_memblock * pw_mempool_import_block(struct pw_mempool *pool,
@@ -131,7 +131,8 @@ struct pw_memblock * pw_mempool_import_block(struct pw_mempool *pool,
 struct pw_memblock * pw_mempool_import(struct pw_mempool *pool,
 		enum pw_memblock_flags flags, uint32_t type, int fd);
 
-/** Free a memblock regardless of the refcount and destroy all mappings */
+/** Force destruction of a block and its local views. Existing imported
+ * views keep their address range until release. */
 void pw_memblock_free(struct pw_memblock *mem);
 
 /** Unref a memblock */
@@ -154,18 +155,21 @@ struct pw_memblock * pw_mempool_find_id(struct pw_mempool *pool, uint32_t id);
 struct pw_memblock * pw_mempool_find_fd(struct pw_mempool *pool, int fd);
 
 
-/** Map a region of a memory block */
+/** Map a nonempty region. Each returned view retains the block until
+ * pw_memmap_free(). Explicit block or pool destruction invalidates its views. */
 struct pw_memmap * pw_memblock_map(struct pw_memblock *block,
-		enum pw_memmap_flags flags, uint32_t offset, uint32_t size,
+		enum pw_memmap_flags flags, uint64_t offset, uint64_t size,
 		uint32_t tag[5]);
 
 /** Map a region of a memory block with \a id */
 struct pw_memmap * pw_mempool_map_id(struct pw_mempool *pool, uint32_t id,
-		enum pw_memmap_flags flags, uint32_t offset, uint32_t size,
+		enum pw_memmap_flags flags, uint64_t offset, uint64_t size,
 		uint32_t tag[5]);
 
+/** Share a subview of an existing, shared mapping from another pool.
+ * The complete span must fit a live view in the source pool. */
 struct pw_memmap * pw_mempool_import_map(struct pw_mempool *pool,
-		struct pw_mempool *other, void *data, uint32_t size, uint32_t tag[5]);
+		struct pw_mempool *other, void *data, uint64_t size, uint32_t tag[5]);
 
 /** find a map with the given tag */
 struct pw_memmap * pw_mempool_find_tag(struct pw_mempool *pool, uint32_t tag[5], size_t size);
@@ -177,28 +181,38 @@ int pw_memmap_free(struct pw_memmap *map);
 /** parameters to map a memory range */
 struct pw_map_range {
 	uint32_t start;		/** offset in first page with start of data */
-	uint32_t offset;	/** page aligned offset to map */
-	uint32_t size;		/** size to map */
+	uint64_t offset;	/** page aligned offset to map */
+	uint64_t size;		/** size to map */
 };
 
 #define PW_MAP_RANGE_INIT (struct pw_map_range){ 0, }
 
 /** Calculate parameters to mmap() memory into \a range so that
  * \a size bytes at \a offset can be mapped with mmap().
- * Returns 0 on success, -EOVERFLOW if offset + size overflows. */
+ * Returns 0 on success, -EINVAL for an invalid page size or -EOVERFLOW
+ * when the file range or rounded span cannot be represented locally.
+ * The output is unchanged on error. A zero length is valid for sizing. */
 PW_API_MEM int pw_map_range_init(struct pw_map_range *range,
-				     uint32_t offset, uint32_t size,
+				     uint64_t offset, uint64_t size,
 				     uint32_t page_size)
 {
-	uint32_t sum, tmp;
-	range->offset = SPA_ROUND_DOWN_N(offset, page_size);
-	range->start = offset - range->offset;
-	if (spa_overflow_add(range->start, size, &sum))
+	struct pw_map_range result;
+	uint64_t end, span;
+
+	if (page_size == 0 || (page_size & (page_size - 1)) != 0)
+		return -EINVAL;
+	if (spa_overflow_add(offset, size, &end) || end > INT64_MAX ||
+	    (off_t)end < 0 || (uint64_t)(off_t)end != end)
 		return -EOVERFLOW;
-	/* Check that rounding up to page_size won't overflow */
-	if (spa_overflow_add(sum, page_size - 1, &tmp))
+
+	result.offset = SPA_ROUND_DOWN_N(offset, page_size);
+	result.start = (uint32_t)(offset - result.offset);
+	/* The signed file bound leaves room for at most 2^31 - 1 padding bytes. */
+	span = SPA_ROUND_UP_N(end - result.offset, page_size);
+	if (span > PTRDIFF_MAX || span > SIZE_MAX)
 		return -EOVERFLOW;
-	range->size = SPA_ROUND_UP_N(sum, page_size);
+	result.size = span;
+	*range = result;
 	return 0;
 }
 

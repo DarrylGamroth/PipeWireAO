@@ -1199,11 +1199,11 @@ static const struct spa_pod *get_buffers_param(struct stream *s,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(MIN_BUFFERS,
 				MIN_BUFFERS, MAX_BUFFERS),
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(blocks),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Int(
-								size,
-								16 * s->frame_size,
-								INT32_MAX),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(stride));
+			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Long(
+								(int64_t)size,
+								(int64_t)16 * s->frame_size,
+								(int64_t)INT32_MAX),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Long((int64_t)stride));
 	return param;
 }
 

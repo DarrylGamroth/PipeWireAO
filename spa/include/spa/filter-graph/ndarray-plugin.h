@@ -26,7 +26,7 @@ extern "C" {
  */
 
 /** Version of the C ABI exported by ndarray plugin libraries. */
-#define SPA_FGN_PLUGIN_ABI_VERSION 8u
+#define SPA_FGN_PLUGIN_ABI_VERSION 9u
 #define SPA_FGN_MEASUREMENT_SOURCE_SUPPORTED 1
 #define SPA_FGN_MAX_METAS 64u
 #define SPA_FGN_MAX_META_BYTES 4096u
@@ -35,7 +35,7 @@ extern "C" {
 /** Symbol exported by an ndarray plugin library. */
 #define SPA_FGN_PLUGIN_ENTRY_NAME "spa_filter_graph_ndarray_plugin_get_interface"
 
-/** Optional cold, synchronous execution-group extension; ABI 8 is unchanged. */
+/** Optional cold, synchronous execution-group extension; ABI 9 is unchanged. */
 #define SPA_FGN_PREPARE_GROUP_NAME "spa_fgn_prepare_group"
 /* Optional member-only entry point with the spa_fgn_prepare_group_func
  * signature. The host offers a complete graph with one conditional root.
@@ -530,7 +530,7 @@ struct spa_fgn_descriptor {
 	/**
 	 * Return prepared metadata requirements for one descriptor port index.
 	 *
-	 * This optional ABI-v8 tail callback runs only during cold graph construction,
+	 * This optional ABI-v9 tail callback runs only during cold graph construction,
 	 * after instantiate(). Return zero on success or a negative errno on failure.
 	 * The returned table is immutable, borrowed, and valid until cleanup(). It
 	 * must contain exactly the static port's metadata IDs and sizes, without
@@ -545,7 +545,7 @@ struct spa_fgn_descriptor {
 	int (*get_port_metadata)(void *instance, uint32_t port,
 			const struct spa_meta_requirement **metas, uint32_t *n_metas);
 
-	/** Optional ABI-v8 tail mask of enum spa_fgn_process_flag. Defaults to zero. */
+	/** Optional ABI-v9 tail mask of enum spa_fgn_process_flag. Defaults to zero. */
 	uint32_t process_flags;
 
 	/**
@@ -591,7 +591,7 @@ static inline bool spa_fgn_descriptor_has_prepare_process_thread(
 		sizeof(descriptor->prepare_process_thread);
 }
 
-/** Whether an ABI-v8 descriptor contains the optional prepared-metadata field. */
+/** Whether an ABI-v9 descriptor contains the optional prepared-metadata field. */
 static inline bool spa_fgn_descriptor_has_get_port_metadata(
 		const struct spa_fgn_descriptor *descriptor)
 {
@@ -600,7 +600,7 @@ static inline bool spa_fgn_descriptor_has_get_port_metadata(
 		sizeof(descriptor->get_port_metadata);
 }
 
-/** Whether an ABI-v8 descriptor contains the optional process flags. */
+/** Whether an ABI-v9 descriptor contains the optional process flags. */
 static inline bool spa_fgn_descriptor_has_process_flags(
 		const struct spa_fgn_descriptor *descriptor)
 {

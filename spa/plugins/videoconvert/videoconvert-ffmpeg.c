@@ -1542,10 +1542,10 @@ static int port_param_buffers(struct impl *this, struct port *port, uint32_t id,
 		SPA_TYPE_OBJECT_ParamBuffers, id,
 		SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(def, min, max),
 		SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(port->blocks),
-		SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Int(
-						size, 16, INT32_MAX),
-		SPA_PARAM_BUFFERS_stride,  SPA_POD_CHOICE_RANGE_Int(
-						port->stride, 0, INT32_MAX));
+		SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Long(
+						(int64_t)size, INT64_C(16), (int64_t)INT32_MAX),
+		SPA_PARAM_BUFFERS_stride,  SPA_POD_CHOICE_RANGE_Long(
+						(int64_t)port->stride, INT64_C(0), (int64_t)INT32_MAX));
 	return 1;
 }
 

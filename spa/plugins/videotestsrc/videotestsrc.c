@@ -261,7 +261,7 @@ static int make_buffer(struct impl *this)
 	struct buffer *b;
 	struct port *port = &this->port;
 	struct spa_io_buffers *io = port->io;
-	uint32_t n_bytes;
+	uint64_t n_bytes;
 
 	if (spa_list_is_empty(&port->empty)) {
 		spa_log_error(this->log, "%p: out of buffers", this);
@@ -545,8 +545,8 @@ impl_node_port_enum_params(void *object, int seq,
 			SPA_TYPE_OBJECT_ParamBuffers, id,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(2, 1, MAX_BUFFERS),
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_Int(port->stride * raw_info->size.height),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(port->stride));
+			SPA_PARAM_BUFFERS_size,    SPA_POD_Long((int64_t)port->stride * raw_info->size.height),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Long((int64_t)port->stride));
 		break;
 	}
 	case SPA_PARAM_Meta:

@@ -26,8 +26,13 @@ extern "C" {
  * version 4: new port_set_mix_info event added
  * version 5: driver nodes are scheduled on the client
  * version 6: client needs to set activation INACTIVE -> FINISHED
+ * version 7: 64-bit shared chunks and Long plane offsets and capacities
+ * version 8: Long buffer ranges, displacements, IO and activation ranges
  */
-#define PW_VERSION_CLIENT_NODE			6
+#define PW_VERSION_CLIENT_NODE			8
+/* Older cores allow newer interface versions. Use a distinct factory so
+ * both directions fail before any shared buffer is exposed. */
+#define PW_CLIENT_NODE_FACTORY			"client-node-v8"
 struct pw_client_node;
 
 #ifndef PW_API_CLIENT_NODE_IMPL
@@ -39,8 +44,8 @@ struct pw_client_node;
 /** information about a buffer */
 struct pw_client_node_buffer {
 	uint32_t mem_id;		/**< the memory id for the metadata */
-	uint32_t offset;		/**< offset in memory */
-	uint32_t size;			/**< size in memory */
+	uint64_t offset;		/**< offset in memory */
+	uint64_t size;			/**< size in memory */
 	struct spa_buffer *buffer;	/**< buffer describing metadata and buffer memory */
 };
 
@@ -60,7 +65,7 @@ struct pw_client_node_buffer {
 
 /** \ref pw_client_node events */
 struct pw_client_node_events {
-#define PW_VERSION_CLIENT_NODE_EVENTS		1
+#define PW_VERSION_CLIENT_NODE_EVENTS		2
 	uint32_t version;
 	/**
 	 * Notify of a new transport area
@@ -77,8 +82,8 @@ struct pw_client_node_events {
 			  int readfd,
 			  int writefd,
 			  uint32_t mem_id,
-			  uint32_t offset,
-			  uint32_t size);
+			  uint64_t offset,
+			  uint64_t size);
 	/**
 	 * Notify of a property change
 	 *
@@ -106,8 +111,8 @@ struct pw_client_node_events {
 	int (*set_io) (void *data,
 			uint32_t id,
 			uint32_t mem_id,
-			uint32_t offset,
-			uint32_t size);
+			uint64_t offset,
+			uint64_t size);
 	/**
 	 * Receive an event from the client node
 	 * \param event the received event */
@@ -188,8 +193,8 @@ struct pw_client_node_events {
 			     uint32_t mix_id,
 			     uint32_t id,
 			     uint32_t mem_id,
-			     uint32_t offset,
-			     uint32_t size);
+			     uint64_t offset,
+			     uint64_t size);
 
 	/**
 	 * Notify the activation record of the next
@@ -205,8 +210,8 @@ struct pw_client_node_events {
 				uint32_t node_id,
 				int signalfd,
 				uint32_t mem_id,
-				uint32_t offset,
-				uint32_t size);
+				uint64_t offset,
+				uint64_t size);
 
 	/**
 	 * Notify about the peer of mix_id
@@ -238,7 +243,7 @@ struct pw_client_node_events {
 
 /** \ref pw_client_node methods */
 struct pw_client_node_methods {
-#define PW_VERSION_CLIENT_NODE_METHODS		0
+#define PW_VERSION_CLIENT_NODE_METHODS		1
 	uint32_t version;
 
 	int (*add_listener) (void *object,

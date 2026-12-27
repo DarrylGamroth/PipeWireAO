@@ -2,9 +2,9 @@ name: NDArray graph
 
 on:
   pull_request:
-    branches: ['release/4.0.12', 'release/4.0.13']
+    branches: ['master', 'release/4.0.13', 'release/5.0.0']
   push:
-    branches: ['release/4.0.12', 'release/4.0.13']
+    branches: ['master', 'release/4.0.13', 'release/5.0.0']
   workflow_dispatch:
 
 permissions:

@@ -442,7 +442,8 @@ static int configured_output_mode(const struct impl *impl)
 	}
 
 	/* Row readers acknowledge returns explicitly instead of exchanging IDs. */
-	if (mode == OUTPUT_MODE_REFCOUNTED && port->node->row_transport)
+	if (port->node->row_transport && (mode == OUTPUT_MODE_REFCOUNTED ||
+	    SPA_FLAG_IS_SET(port->node->spa_flags, SPA_NODE_FLAG_POLL_DRIVER)))
 		mode = OUTPUT_MODE_RELIABLE;
 	return mode;
 }

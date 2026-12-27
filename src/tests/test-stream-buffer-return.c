@@ -87,9 +87,33 @@ static void test_failed_return(enum spa_direction direction, bool with_busy)
 	spa_assert_se(pw_stream_dequeue_buffer(&impl.this) == loan);
 }
 
+#if defined(__linux__) && PTRDIFF_MAX > INT32_MAX
+#include "test-wide-buffer-map.h"
+
+static int use_wide_buffers(void *data, struct spa_buffer **buffers, uint32_t count)
+{
+	struct stream *impl = data;
+
+	return impl_port_use_buffers(impl, SPA_DIRECTION_INPUT, 0, 0, buffers, count);
+}
+
+static void test_wide_mapping(void)
+{
+	struct pw_context context = { .sc_pagesize = sysconf(_SC_PAGESIZE) };
+	struct stream impl = { .context = &context, .direction = SPA_DIRECTION_INPUT,
+		.flags = PW_STREAM_FLAG_MAP_BUFFERS };
+
+	spa_hook_list_init(&impl.this.listener_list);
+	check_wide_buffer_map(&impl, use_wide_buffers);
+}
+#endif
+
 int main(int argc, char *argv[])
 {
 	pw_init(&argc, &argv);
+#if defined(__linux__) && PTRDIFF_MAX > INT32_MAX
+	test_wide_mapping();
+#endif
 	if (argc > 1 && spa_streq(argv[1], "input")) {
 		test_return(SPA_DIRECTION_INPUT, true);
 	} else {

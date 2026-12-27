@@ -538,10 +538,10 @@ static struct pw_stream *create_endpoint_stream(struct fixture *fixture,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(3),
 			SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
 			SPA_PARAM_BUFFERS_size,
-			SPA_POD_Int(PAYLOAD_WORDS * (int32_t)sizeof(uint32_t)),
+			SPA_POD_Long((int64_t)PAYLOAD_WORDS * (int64_t)sizeof(uint32_t)),
 			SPA_PARAM_BUFFERS_stride,
-			SPA_POD_Int(fixture->video_format ?
-					PAYLOAD_WORDS * sizeof(uint32_t) : sizeof(uint32_t)),
+			SPA_POD_Long((int64_t)(fixture->video_format ?
+					PAYLOAD_WORDS * sizeof(uint32_t) : sizeof(uint32_t))),
 			SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
 			SPA_PARAM_BUFFERS_dataType,
 			SPA_POD_CHOICE_FLAGS_Int(1u << SPA_DATA_MemFd));

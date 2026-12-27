@@ -1671,6 +1671,9 @@ static int spa_v4l2_use_buffers(struct impl *this, struct spa_buffer **buffers, 
 		if (port->memtype == V4L2_MEMORY_USERPTR ||
 		    port->memtype == V4L2_MEMORY_MMAP) {
 			void *data;
+			/* v4l2_buffer.length remains a device-side 32-bit field. */
+			if (d[0].maxsize > UINT32_MAX || d[0].mapoffset > INT64_MAX)
+				return -EOVERFLOW;
 			if (d[0].data == NULL) {
 
 				data = mmap(NULL,
@@ -1844,7 +1847,7 @@ again:
 			}
 			b->ptr = d[0].data = data;
 			SPA_FLAG_SET(b->flags, BUFFER_FLAG_MAPPED);
-			spa_log_debug(this->log, "mmap offset:%u data:%p", d[0].mapoffset, b->ptr);
+			spa_log_debug(this->log, "mmap offset:%"PRIu64" data:%p", d[0].mapoffset, b->ptr);
 			use_expbuf = false;
 		} else {
 			spa_log_error(this->log, "%s: unsupported data type:%08x",

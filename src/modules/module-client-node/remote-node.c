@@ -179,7 +179,7 @@ static struct mix *create_mix(struct node_data *data, struct pw_impl_port *port,
 }
 
 static int client_node_transport(void *_data,
-			int readfd, int writefd, uint32_t mem_id, uint32_t offset, uint32_t size)
+			int readfd, int writefd, uint32_t mem_id, uint64_t offset, uint64_t size)
 {
 	struct node_data *data = _data;
 	struct pw_impl_node *node = data->node;
@@ -407,8 +407,8 @@ static int
 client_node_set_io(void *_data,
 		   uint32_t id,
 		   uint32_t memid,
-		   uint32_t offset,
-		   uint32_t size)
+		   uint64_t offset,
+		   uint64_t size)
 {
 	struct node_data *data = _data;
 	struct pw_impl_node *node = data->node;
@@ -624,7 +624,7 @@ client_node_port_use_buffers(void *_data,
 
 	for (i = 0; i < n_buffers; i++) {
 		size_t size;
-		off_t offset;
+		uint64_t offset;
 		struct pw_memmap *mm;
 
 		mm = pw_mempool_map_id(data->pool, buffers[i].mem_id,
@@ -637,15 +637,17 @@ client_node_port_use_buffers(void *_data,
 		bid = pw_array_add(&mix->buffers, sizeof(struct buffer));
 		if (bid == NULL) {
 			res = -errno;
+			pw_memmap_free(mm);
 			goto error_exit_cleanup;
 		}
+		bid->buf = NULL;
 		bid->id = i;
 		bid->mem = mm;
 
 		if (data->allow_mlock && mlock(mm->ptr, mm->size) < 0)
 			if (errno != ENOMEM || !mlock_warned) {
 				pw_log(data->warn_mlock ? SPA_LOG_LEVEL_WARN : SPA_LOG_LEVEL_DEBUG,
-						"Failed to mlock memory %p %u: %s",
+						"Failed to mlock memory %p %"PRIu64": %s",
 						mm->ptr, mm->size,
 						errno == ENOMEM ?
 						"This is not a problem but for best performance, "
@@ -670,7 +672,7 @@ client_node_port_use_buffers(void *_data,
 		b->datas = SPA_PTROFF(b->metas, sizeof(struct spa_meta) * b->n_metas,
 				       struct spa_data);
 
-		pw_log_debug("add buffer mem:%d id:%d offset:%u size:%u %p", mm->block->id,
+		pw_log_debug("add buffer mem:%d id:%d offset:%"PRIu64" size:%"PRIu64" %p", mm->block->id,
 				bid->id, buffers[i].offset, buffers[i].size, bid->buf);
 
 		offset = 0;
@@ -682,7 +684,7 @@ client_node_port_use_buffers(void *_data,
 				goto error_exit_cleanup;
 			}
 			m->data = SPA_PTROFF(mm->ptr, offset, void);
-			offset += SPA_ROUND_UP_N(m->size, 8);
+			offset += SPA_ROUND_UP_N((uint64_t)m->size, 8);
 		}
 
 		if (offset + sizeof(struct spa_chunk) * b->n_datas > mm->size) {
@@ -698,8 +700,10 @@ client_node_port_use_buffers(void *_data,
 			    SPA_PTROFF(mm->ptr, offset + sizeof(struct spa_chunk) * j,
 				       struct spa_chunk);
 
-			if (flags & SPA_NODE_BUFFERS_FLAG_ALLOC)
+			if (flags & SPA_NODE_BUFFERS_FLAG_ALLOC) {
+				d->data = NULL;
 				continue;
+			}
 
 			if (d->type == SPA_DATA_MemId) {
 				uint32_t mem_id = SPA_PTR_TO_UINT32(d->data);
@@ -712,22 +716,27 @@ client_node_port_use_buffers(void *_data,
 					goto error_exit_cleanup;
 				}
 
+				if (bm->type == SPA_DATA_MemFd &&
+				    (d->mapoffset > bm->size || d->maxsize > bm->size - d->mapoffset)) {
+					res = -EINVAL;
+					goto error_exit_cleanup;
+				}
 				d->fd = bm->fd;
 				d->type = bm->type;
 				d->data = NULL;
 
-				pw_log_debug(" data %d %u -> fd %d maxsize %d flags:%08x",
+				pw_log_debug(" data %d %u -> fd %d maxsize %"PRIu64" flags:%08x",
 						j, bm->id, bm->fd, d->maxsize, d->flags);
 			} else if (d->type == SPA_DATA_MemPtr) {
-				int offs = SPA_PTR_TO_INT(d->data);
-				if (offs < 0 || (uint32_t)offs > mm->size ||
-				    d->maxsize > mm->size - (uint32_t)offs) {
+				uint64_t offs = (uintptr_t)d->data;
+				if (offs > mm->size ||
+				    d->maxsize > mm->size - offs) {
 					res = -EINVAL;
 					goto error_exit_cleanup;
 				}
 				d->data = SPA_PTROFF(mm->ptr, offs, void);
 				d->fd = -1;
-				pw_log_debug(" data %d id:%u -> mem:%p offs:%d maxsize:%d flags:%08x",
+				pw_log_debug(" data %d id:%u -> mem:%p offs:%"PRIu64" maxsize:%"PRIu64" flags:%08x",
 						j, bid->id, d->data, offs, d->maxsize, d->flags);
 			} else {
 				pw_log_warn("unknown buffer data type %d", d->type);
@@ -743,10 +752,12 @@ client_node_port_use_buffers(void *_data,
 		mix->port->buffers.n_buffers = n_buffers;
 
 	if (flags & SPA_NODE_BUFFERS_FLAG_ALLOC) {
-		pw_client_node_port_buffers(data->client_node,
+		res = pw_client_node_port_buffers(data->client_node,
 				direction, port_id, mix_id,
 				n_buffers,
 				bufs);
+		if (res < 0)
+			goto error_exit_cleanup;
 	}
 	return res;
 
@@ -767,8 +778,8 @@ client_node_port_set_io(void *_data,
                         uint32_t mix_id,
                         uint32_t id,
                         uint32_t memid,
-                        uint32_t offset,
-                        uint32_t size)
+                        uint64_t offset,
+                        uint64_t size)
 {
 	struct node_data *data = _data;
 	struct pw_proxy *proxy = (struct pw_proxy*)data->client_node;
@@ -826,8 +837,8 @@ client_node_set_activation(void *_data,
                         uint32_t node_id,
                         int signalfd,
                         uint32_t memid,
-                        uint32_t offset,
-                        uint32_t size)
+                        uint64_t offset,
+                        uint64_t size)
 {
 	struct node_data *data = _data;
 	struct pw_proxy *proxy = (struct pw_proxy*)data->client_node;
@@ -850,10 +861,10 @@ client_node_set_activation(void *_data,
 		ptr = mm->ptr;
 	}
 	if (data->remote_id == node_id) {
-		pw_log_debug("node %p: our activation %u: %u %p %u %u", node, node_id,
+		pw_log_debug("node %p: our activation %u: %u %p %"PRIu64" %"PRIu64, node, node_id,
 				memid, ptr, offset, size);
 	} else {
-		pw_log_debug("node %p: set activation %u: %u %p %u %u", node, node_id,
+		pw_log_debug("node %p: set activation %u: %u %p %"PRIu64" %"PRIu64, node, node_id,
 				memid, ptr, offset, size);
 	}
 
@@ -1231,7 +1242,7 @@ static struct pw_proxy *node_export(struct pw_core *core, void *object, bool do_
 	pw_properties_set(node->properties, "pipewireao.row-transport-return", "true");
 	pw_properties_set(node->properties, PW_POLL_BUFFER_RETURN_KEY, "true");
 	client_node = pw_core_create_object(core,
-			"client-node",
+			PW_CLIENT_NODE_FACTORY,
 			PW_TYPE_INTERFACE_ClientNode,
 			PW_VERSION_CLIENT_NODE,
 			&node->properties->dict,

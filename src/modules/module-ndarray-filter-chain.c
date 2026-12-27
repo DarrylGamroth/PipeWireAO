@@ -35,6 +35,7 @@
 #include <pipewire/filter.h>
 #include <pipewire/ndarray-dmabuf.h>
 #include <pipewire/ndarray-rdma.h>
+#include <pipewire/ndarray-row-view.h>
 #include <pipewire/impl.h>
 #include <pipewire/run-control.h>
 
@@ -81,6 +82,8 @@ PW_LOG_TOPIC_STATIC(mod_topic, "mod." NAME);
  * cycle receives zeros; a successful graph reset clears the retained output.
  * `pipewireao.fifo-inputs=true` consumes the oldest input buffer and retains
  * it until all required buffers are available for the graph cycle.
+ * FIFO host inputs with the raw-pixel-row-block U16_LE schema accept
+ * a packed row-major block at a byte offset within a mapped frame.
  * For a direct execution group, pipewireao.completion-timeout-ns and
  * pipewireao.publication-margin-ns opt into capacity-one event-driven
  * completion. The timeout starts at filter ingress. Use a synchronous
@@ -102,6 +105,7 @@ static const struct spa_dict_item module_props[] = {
 struct impl;
 
 struct port {
+	struct ndarray_row_view row_view;
 	struct impl *impl;
 	uint32_t index;
 	enum spa_direction direction;
@@ -369,7 +373,7 @@ static void log_graph_report(const struct spa_fgn_graph *graph)
 }
 
 static int fgn_format_size(const struct spa_fgn_format *format,
-		size_t *size, int32_t *stride)
+		size_t *size, int64_t *stride)
 {
 	size_t elements = 1, bytes, contiguous;
 	uint32_t element_size, axis, i;
@@ -395,10 +399,10 @@ static int fgn_format_size(const struct spa_fgn_format *format,
 	axis = format->layout == SPA_NDARRAY_LAYOUT_ROW_MAJOR
 		? format->n_dimensions - 1 : 0;
 	contiguous = (size_t)format->shape[axis] * element_size;
-	if (bytes > INT32_MAX || contiguous > INT32_MAX)
+	if (bytes > PTRDIFF_MAX || contiguous > INT64_MAX)
 		return -EOVERFLOW;
 	*size = bytes;
-	*stride = (int32_t)contiguous;
+	*stride = (int64_t)contiguous;
 	return 0;
 }
 
@@ -474,7 +478,7 @@ static int configure_startup_parameters(struct impl *impl,
 		const char *qualified_name;
 		struct stat st;
 		size_t size;
-		int32_t stride;
+		int64_t stride;
 		uint32_t input_port;
 		int fd;
 
@@ -539,14 +543,14 @@ static int configure_startup_parameters(struct impl *impl,
 		parameter->size = size;
 		parameter->chunk = (struct spa_chunk) {
 			.offset = 0,
-			.size = (uint32_t)size,
+			.size = size,
 			.stride = stride,
 		};
 		parameter->data = (struct spa_data) {
 			.type = SPA_DATA_MemPtr,
 			.flags = SPA_DATA_FLAG_READABLE,
 			.fd = -1,
-			.maxsize = (uint32_t)size,
+			.maxsize = size,
 			.data = parameter->mapping,
 			.chunk = &parameter->chunk,
 		};
@@ -639,7 +643,7 @@ static bool feedback_format_equal(const struct spa_fgn_format *input,
 }
 
 static int init_feedback_buffer(struct feedback_buffer *buffer,
-		size_t size, int32_t stride, bool input,
+		size_t size, int64_t stride, bool input,
 		const struct spa_fgn_port_info *output_info)
 {
 	uint32_t offset = 0;
@@ -650,14 +654,14 @@ static int init_feedback_buffer(struct feedback_buffer *buffer,
 	buffer->size = size;
 	buffer->chunk = (struct spa_chunk) {
 		.offset = 0,
-		.size = input ? (uint32_t)size : 0,
+		.size = input ? size : 0,
 		.stride = stride,
 	};
 	buffer->data = (struct spa_data) {
 		.type = SPA_DATA_MemPtr,
 		.flags = SPA_DATA_FLAG_READWRITE,
 		.fd = -1,
-		.maxsize = (uint32_t)size,
+		.maxsize = size,
 		.data = buffer->memory,
 		.chunk = &buffer->chunk,
 	};
@@ -729,7 +733,7 @@ static int configure_feedback_bridges(struct impl *impl,
 		const struct spa_fgn_format *input_format, *output_format;
 		const char *input_name;
 		size_t input_size, output_size;
-		int32_t input_stride, output_stride;
+		int64_t input_stride, output_stride;
 		uint32_t previous;
 
 		if (!spa_strstartswith(item->key, FEEDBACK_PREFIX))
@@ -1370,6 +1374,15 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 	/* Reserve the wakeup before submission. Every started worker needs
 	 * a completion callback even if publication is revoked. */
 	struct ndarray_access access = { 0 };
+	if (ready && impl->fifo_inputs) {
+		for (i = 0; i < impl->n_inputs; i++) {
+			if (impl->inputs[i] && impl->process_inputs[i] &&
+			    !ndarray_row_view_valid(&impl->inputs[i]->row_view, impl->process_inputs[i])) {
+				finish_sample(impl, -EMSGSIZE);
+				return;
+			}
+		}
+	}
 	if (ready && impl->stage) {
 		struct pw_buffer **inputs = impl->input_buffers;
 		if (impl->device_inputs) {
@@ -1798,6 +1811,15 @@ static int prepare_device_inputs(struct impl *impl)
 	return 0;
 }
 
+static struct ndarray_row_view graph_row_view(const struct impl *impl,
+		enum spa_direction direction, uint32_t flags,
+		const struct spa_fgn_format *format, size_t size, int64_t stride)
+{
+	return ndarray_row_view_init(direction == SPA_DIRECTION_INPUT && impl->fifo_inputs &&
+			!impl->stage && !impl->mapped_dmabuf && !(flags & SPA_FGN_PORT_FLAG_PARAMETER),
+			format->schema, format->element_type, format->layout, format->n_dimensions, size, stride);
+}
+
 static int add_graph_port(struct impl *impl, enum spa_direction direction,
 		uint32_t index)
 {
@@ -1811,7 +1833,7 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 	struct port *port;
 	const char *name;
 	size_t size;
-	int32_t stride;
+	int64_t stride;
 	uint32_t n_params = 0;
 	int32_t depth = impl->stage ? pw_rdma_stage_depth(impl->stage) : 64;
 	int res;
@@ -1847,17 +1869,22 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 		wire_format.rate_num = impl->rate.num;
 		wire_format.rate_denom = impl->rate.denom;
 	}
+	struct spa_pod_frame frame;
+	struct ndarray_row_view row_view = graph_row_view(impl, direction, info->flags,
+			format, size, stride);
+
 	params[n_params++] = build_format(&builder, SPA_PARAM_EnumFormat, &wire_format);
-	params[n_params++] = spa_pod_builder_add_object(&builder,
-			SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+	spa_pod_builder_push_object(&builder, &frame, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
+	ndarray_add_buffer_size(&builder, &row_view);
+	spa_pod_builder_add(&builder,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(SPA_MIN(4, depth), 2, depth),
 			SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size, SPA_POD_Int((int32_t)size),
-			SPA_PARAM_BUFFERS_stride, SPA_POD_Int(stride),
+			SPA_PARAM_BUFFERS_stride, SPA_POD_Long((int64_t)stride),
 			SPA_PARAM_BUFFERS_metaType, SPA_POD_Int(1u << SPA_META_Header),
 			SPA_PARAM_BUFFERS_dataType,
 			SPA_POD_CHOICE_FLAGS_Int(impl->stage ? 1u << SPA_DATA_DmaBuf : ndarray_memory_types(impl->mapped_dmabuf &&
-				!(info->flags & SPA_FGN_PORT_FLAG_PARAMETER))));
+				!(info->flags & SPA_FGN_PORT_FLAG_PARAMETER))), 0);
+	params[n_params++] = spa_pod_builder_pop(&builder, &frame);
 	params[n_params++] = spa_pod_builder_add_object(&builder,
 			SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
 			SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
@@ -1900,6 +1927,7 @@ static int add_graph_port(struct impl *impl, enum spa_direction direction,
 	port->direction = direction;
 	port->flags = info->flags;
 	port->wire_format = wire_format;
+	port->row_view = row_view;
 	ndarray_parameter_handoff_init(&port->parameter_handoff);
 	atomic_init(&port->dropped_parameters, 0);
 	if (direction == SPA_DIRECTION_INPUT)

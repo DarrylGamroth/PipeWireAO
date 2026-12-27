@@ -318,7 +318,7 @@ static void check_options(const struct spa_handle_factory *factory, struct spa_h
 	const struct spa_dict_item bad[] = {
 		SPA_DICT_ITEM_INIT(SPA_KEY_NODE_NAME, long_name),
 		SPA_DICT_ITEM_INIT(SPA_KEY_NODE_DESCRIPTION, long_name),
-		SPA_DICT_ITEM_INIT(SPA_KEY_API_PIPEWIREAO_DISCARD_MINIMUM_BUFFER_SIZE, "2147483648"),
+		SPA_DICT_ITEM_INIT(SPA_KEY_API_PIPEWIREAO_DISCARD_MINIMUM_BUFFER_SIZE, "9223372036854775808"),
 		SPA_DICT_ITEM_INIT(SPA_KEY_API_PIPEWIREAO_DISCARD_MINIMUM_BUFFER_SIZE, "invalid"),
 	};
 
@@ -353,7 +353,7 @@ static void exercise(const struct spa_handle_factory *factory)
 	uint32_t buffer_size_choice = SPA_CHOICE_None;
 	uint32_t node_io_id = SPA_ID_INVALID;
 	int32_t node_io_size = 0;
-	int32_t buffer_size = -1;
+	int64_t buffer_size = -1;
 	struct test_buffer storage[2];
 	struct spa_buffer *buffers[2];
 	struct spa_io_buffers io = SPA_IO_BUFFERS_INIT;
@@ -367,7 +367,7 @@ static void exercise(const struct spa_handle_factory *factory)
 		SPA_DICT_ITEM_INIT(SPA_KEY_NODE_DESCRIPTION,
 				"Format-independent test sink"),
 		SPA_DICT_ITEM_INIT(SPA_KEY_API_PIPEWIREAO_DISCARD_MINIMUM_BUFFER_SIZE,
-				"64"),
+				"4294971392"),
 	};
 	const struct spa_dict node_info = SPA_DICT_INIT_ARRAY(node_items);
 	uint64_t digest = UINT64_C(14695981039346656037);
@@ -400,7 +400,7 @@ static void exercise(const struct spa_handle_factory *factory)
 	spa_assert_se(spa_streq(capture.node_name, "discard-test"));
 	spa_assert_se(spa_streq(capture.node_description,
 			"Format-independent test sink"));
-	spa_assert_se(spa_streq(capture.minimum_buffer_size, "64"));
+	spa_assert_se(spa_streq(capture.minimum_buffer_size, "4294971392"));
 	spa_assert_se(spa_streq(capture.port_name, "in"));
 	spa_assert_se(capture.port_flags ==
 			(SPA_PORT_FLAG_NO_REF | SPA_PORT_FLAG_TERMINAL));
@@ -483,8 +483,8 @@ static void exercise(const struct spa_handle_factory *factory)
 	spa_assert_se(buffer_size_values != NULL);
 	spa_assert_se(buffer_size_choice == SPA_CHOICE_Range);
 	spa_assert_se(buffer_size_value_count == 3);
-	spa_assert_se(spa_pod_get_int(buffer_size_values, &buffer_size) == 0);
-	spa_assert_se(buffer_size == 64);
+	spa_assert_se(spa_pod_get_long(buffer_size_values, &buffer_size) == 0);
+	spa_assert_se(buffer_size == INT64_C(4294971392));
 	spa_assert_se(spa_node_send_command(node, &start) == -EIO);
 
 	init_test_buffers(&storage[0], &storage[1]);

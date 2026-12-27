@@ -94,7 +94,7 @@ struct fgn_port {
 	struct fgn_storage storage;
 	struct spa_buffer *cycle_buffer;
 	struct spa_chunk *cycle_chunk;
-	uint32_t cycle_offset;
+	uint64_t cycle_offset;
 };
 
 struct fgn_node {
@@ -254,7 +254,7 @@ static int format_size(const struct spa_fgn_format *format, size_t *size)
 		if (spa_overflow_mul(elements, format->shape[i], &elements))
 			return -EOVERFLOW;
 	}
-	if (spa_overflow_mul(elements, element_size, &bytes) || bytes > UINT32_MAX)
+	if (spa_overflow_mul(elements, element_size, &bytes) || bytes > PTRDIFF_MAX)
 		return -EOVERFLOW;
 	*size = bytes;
 	return 0;
@@ -288,7 +288,7 @@ static int storage_init(struct fgn_storage *storage,
 	contiguous_axis = format->layout == SPA_NDARRAY_LAYOUT_ROW_MAJOR
 		? format->n_dimensions - 1 : 0;
 	contiguous = (size_t)format->shape[contiguous_axis] * element_size;
-	if (contiguous > INT32_MAX)
+	if (contiguous > INT64_MAX)
 		return -EOVERFLOW;
 	if ((res = posix_memalign(&storage->memory, SPA_CACHE_LINE_SIZE, size)) != 0)
 		return -res;
@@ -296,7 +296,7 @@ static int storage_init(struct fgn_storage *storage,
 
 	storage->chunk.offset = 0;
 	storage->chunk.size = size;
-	storage->chunk.stride = (int32_t)contiguous;
+	storage->chunk.stride = (int64_t)contiguous;
 	storage->data.type = SPA_DATA_MemPtr;
 	storage->data.flags = SPA_DATA_FLAG_READWRITE;
 	storage->data.fd = -1;
@@ -2033,7 +2033,7 @@ static uint32_t node_port_ordinal(const struct fgn_node *node,
 	return SPA_ID_INVALID;
 }
 
-static void node_output_buffer_bytes(const struct fgn_node *node,
+static int node_output_buffer_bytes(const struct fgn_node *node,
 		uint64_t *allocated, uint64_t *internal)
 {
 	uint32_t i;
@@ -2043,10 +2043,12 @@ static void node_output_buffer_bytes(const struct fgn_node *node,
 	for (i = 0; i < node->n_outputs; i++) {
 		const struct fgn_port *port = node->outputs[i];
 
-		*allocated += port->payload_size;
+		if (spa_overflow_add(*allocated, port->payload_size, allocated))
+			return -EOVERFLOW;
 		if (port->external == SPA_ID_INVALID)
 			*internal += port->payload_size;
 	}
+	return 0;
 }
 
 static uint32_t node_capabilities(const struct fgn_node *node)
@@ -2095,10 +2097,11 @@ int spa_fgn_graph_get_info(const struct spa_fgn_graph *graph,
 	for (i = 0; i < graph->n_nodes; i++) {
 		uint64_t node_allocated, node_internal;
 
-		node_output_buffer_bytes(graph->nodes[i], &node_allocated,
-				&node_internal);
-		allocated += node_allocated;
-		internal += node_internal;
+		if (node_output_buffer_bytes(graph->nodes[i], &node_allocated,
+				&node_internal) < 0 ||
+		    spa_overflow_add(allocated, node_allocated, &allocated) ||
+		    spa_overflow_add(internal, node_internal, &internal))
+			return -EOVERFLOW;
 	}
 	*info = (struct spa_fgn_graph_info) {
 		.struct_size = sizeof(*info),
@@ -2127,7 +2130,8 @@ int spa_fgn_graph_get_node_info(const struct spa_fgn_graph *graph,
 	if (execution_index >= graph->n_nodes)
 		return -ENOENT;
 	node = graph->order[execution_index];
-	node_output_buffer_bytes(node, &allocated, &internal);
+	if (node_output_buffer_bytes(node, &allocated, &internal) < 0)
+		return -EOVERFLOW;
 	*info = (struct spa_fgn_node_info) {
 		.struct_size = sizeof(*info),
 		.execution_index = execution_index,
@@ -2189,17 +2193,17 @@ int spa_fgn_graph_get_node_port_info(const struct spa_fgn_graph *graph,
 		.port_ordinal = port_ordinal,
 		.info = port->info,
 		.format = port->format,
-		.payload_bytes = (uint32_t)port->payload_size,
+		.payload_bytes = port->payload_size,
 		.external_index = port->external,
 		.source_execution_index = source_execution_index,
 		.source_port_ordinal = source_port_ordinal,
 		.n_consumers = direction == SPA_DIRECTION_OUTPUT
 			? port->n_consumers : 0,
 		.allocated_buffer_bytes = direction == SPA_DIRECTION_OUTPUT
-			? (uint32_t)port->payload_size : 0,
+			? port->payload_size : 0,
 		.internal_buffer_bytes = direction == SPA_DIRECTION_OUTPUT &&
 			port->external == SPA_ID_INVALID
-			? (uint32_t)port->payload_size : 0,
+			? port->payload_size : 0,
 	};
 	return 0;
 }
@@ -3544,7 +3548,7 @@ static bool publish_graph_parameter_transaction(struct spa_fgn_graph *graph)
 }
 
 static int validate_completed_output(struct spa_buffer *buffer,
-		size_t payload_size, uint32_t expected_offset,
+		size_t payload_size, uint64_t expected_offset,
 		bool conditional)
 {
 	struct spa_data *data = &buffer->datas[0];
@@ -3825,7 +3829,7 @@ int spa_fgn_graph_complete(struct spa_fgn_graph *graph, bool accept)
 }
 
 int spa_fgn_graph_prepare_device(struct spa_fgn_graph *graph, void *data,
-		int (*scratch)(void *, uint32_t, uint64_t *), spa_fgn_device_copy_t copy)
+		int (*scratch)(void *, uint64_t, uint64_t *), spa_fgn_device_copy_t copy)
 {
 	if (!graph || !copy || !scratch || graph->active || graph->device_copy ||
 	    graph->has_feedback || graph->execution_groups)
@@ -3898,7 +3902,7 @@ int spa_fgn_graph_prepare_device(struct spa_fgn_graph *graph, void *data,
 	return 0;
 }
 
-static struct spa_fgn_device_port device_port(struct spa_buffer *buffer, uint32_t bytes)
+static struct spa_fgn_device_port device_port(struct spa_buffer *buffer, uint64_t bytes)
 {
 	struct spa_data *data = buffer->datas;
 	return (struct spa_fgn_device_port) {

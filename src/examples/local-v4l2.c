@@ -154,8 +154,8 @@ static int impl_port_enum_params(void *object, int seq,
 			SPA_TYPE_OBJECT_ParamBuffers, id,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(2, 1, 32),
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_Int(d->stride * d->format.size.height),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(d->stride));
+			SPA_PARAM_BUFFERS_size,    SPA_POD_Long((int64_t)d->stride * d->format.size.height),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Long((int64_t)d->stride));
 		break;
 
 	case SPA_PARAM_Meta:
@@ -369,7 +369,7 @@ static int make_nodes(struct data *data)
 			NULL);
 
 	data->out = pw_core_create_object(data->core,
-			"spa-node-factory",
+			PW_SPA_NODE_FACTORY,
 			PW_TYPE_INTERFACE_Node,
 			PW_VERSION_NODE,
 			&props->dict, 0);
@@ -394,7 +394,7 @@ static int make_nodes(struct data *data)
 			PW_KEY_LINK_INPUT_NODE, "%d", pw_proxy_get_bound_id(data->in));
 
 	data->link = pw_core_create_object(data->core,
-			"link-factory",
+			PW_LINK_FACTORY,
 			PW_TYPE_INTERFACE_Link,
 			PW_VERSION_LINK,
 			&props->dict, 0);

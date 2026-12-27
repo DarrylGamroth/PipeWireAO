@@ -395,7 +395,7 @@ static void on_stream_add_buffer(void *_data, struct pw_buffer *buffer)
 
 	/* truncate to the right size before we set seals */
 	if (ftruncate(d[0].fd, d[0].maxsize) < 0) {
-		pw_log_error("can't truncate to %d: %m", d[0].maxsize);
+		pw_log_error("can't truncate to %"PRIu64": %m", d[0].maxsize);
 		return;
 	}
 #ifdef HAVE_MEMFD_CREATE
@@ -645,8 +645,8 @@ on_stream_format_changed(struct data *data, const struct spa_pod *param)
 		SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
 		SPA_PARAM_BUFFERS_buffers,  SPA_POD_CHOICE_RANGE_Int(8, 2, MAX_BUFFERS),
 		SPA_PARAM_BUFFERS_blocks,   SPA_POD_Int(blocks),
-		SPA_PARAM_BUFFERS_size,     SPA_POD_Int(size),
-		SPA_PARAM_BUFFERS_stride,   SPA_POD_Int(stride),
+		SPA_PARAM_BUFFERS_size,     SPA_POD_Long((int64_t)size),
+		SPA_PARAM_BUFFERS_stride,   SPA_POD_Long((int64_t)stride),
 		SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(buffertypes));
 
 	params[n_params++] = spa_pod_builder_add_object(&b,

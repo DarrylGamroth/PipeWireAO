@@ -1692,7 +1692,7 @@ static int create_link_with_properties(struct data *data, const struct pw_proper
 	struct proxy_data *pd;
 
 	proxy = (struct pw_proxy*)pw_core_create_object(rd->core,
-					  "link-factory",
+					  PW_LINK_FACTORY,
 					  PW_TYPE_INTERFACE_Link,
 					  PW_VERSION_LINK,
 					  props ? &props->dict : NULL,

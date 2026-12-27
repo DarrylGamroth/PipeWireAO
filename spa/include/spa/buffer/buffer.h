@@ -50,12 +50,12 @@ enum spa_data_type {
 
 /** Chunk of memory, can change for each buffer */
 struct spa_chunk {
-	uint32_t offset;		/**< offset of valid data. Should be taken
+	uint64_t offset;		/**< offset of valid data. Should be taken
 					  *  modulo the data maxsize to get the offset
 					  *  in the data memory. */
-	uint32_t size;			/**< size of valid data. Should be clamped to
+	uint64_t size;			/**< size of valid data. Should be clamped to
 					  *  maxsize. */
-	int32_t stride;			/**< stride of valid data */
+	int64_t stride;			/**< stride of valid data */
 #define SPA_CHUNK_FLAG_NONE		0
 #define SPA_CHUNK_FLAG_CORRUPTED	(1u<<0)	/**< chunk data is corrupted in some way */
 #define SPA_CHUNK_FLAG_EMPTY		(1u<<1)	/**< chunk data is empty with media specific
@@ -63,6 +63,7 @@ struct spa_chunk {
 						  *  could be used to optimize processing. */
 #define SPA_CHUNK_FLAG_FADE		(1u<<2)	/**< data contains fade-in/out */
 	int32_t flags;			/**< chunk flags */
+	uint32_t reserved;		/**< reserved for future use, set to zero */
 };
 
 /** Data for a buffer this stays constant for a buffer */
@@ -88,8 +89,8 @@ struct spa_data {
 #define SPA_DATA_FLAG_HUGE_1GB	 (1u<<30)	/**< huge-page size is 1 GiB */
 	uint32_t flags;			/**< data flags */
 	int64_t fd;			/**< optional fd for data */
-	uint32_t mapoffset;		/**< offset to map fd at, this is page aligned */
-	uint32_t maxsize;		/**< max size of data */
+	uint64_t mapoffset;		/**< offset to map fd at, this is page aligned */
+	uint64_t maxsize;		/**< max size of data */
 	void *data;			/**< optional data pointer */
 	struct spa_chunk *chunk;	/**< valid chunk of memory */
 };

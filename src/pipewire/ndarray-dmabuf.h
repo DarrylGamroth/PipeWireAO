@@ -84,7 +84,8 @@ static inline int ndarray_sync_plane(struct pw_buffer *loan, bool output,
 			return -ENOTSUP;
 		if (fstat(d->fd, &st) < 0)
 			return -errno;
-		if (st.st_size <= 0 || (uint64_t)d->mapoffset + d->maxsize > (uint64_t)st.st_size)
+		if (st.st_size <= 0 || d->mapoffset > (uint64_t)st.st_size ||
+		    d->maxsize > (uint64_t)st.st_size - d->mapoffset)
 			return -ERANGE;
 		if (output) {
 			int res;

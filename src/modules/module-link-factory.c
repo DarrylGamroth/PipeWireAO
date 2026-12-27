@@ -120,7 +120,7 @@
  * - `pw-link`: a tool to manage port links
  */
 
-#define NAME "link-factory"
+#define NAME PW_LINK_FACTORY
 
 PW_LOG_TOPIC_STATIC(mod_topic, "mod." NAME);
 #define PW_LOG_TOPIC_DEFAULT mod_topic
@@ -612,7 +612,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	PW_LOG_TOPIC_INIT(mod_topic);
 
 	factory = pw_context_create_factory(context,
-				 "link-factory",
+				 PW_LINK_FACTORY,
 				 PW_TYPE_INTERFACE_Link,
 				 PW_VERSION_LINK,
 				 pw_properties_new(

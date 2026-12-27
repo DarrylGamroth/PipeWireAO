@@ -3,6 +3,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include <errno.h>
+#include <inttypes.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -423,11 +424,11 @@ impl_node_port_enum_params(void *object, int seq,
 			SPA_TYPE_OBJECT_ParamBuffers, id,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(1, 1, MAX_BUFFERS),
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(this->blocks),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Int(
-								this->quantum_limit * this->stride,
-								16 * this->stride,
-								INT32_MAX),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(this->stride));
+			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Long(
+								(int64_t)this->quantum_limit * this->stride,
+								(int64_t)16 * this->stride,
+								(int64_t)INT32_MAX),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Long((int64_t)this->stride));
 		break;
 	case SPA_PARAM_Meta:
 		switch (result.index) {
@@ -690,7 +691,7 @@ impl_node_port_use_buffers(void *object,
 		if (direction == SPA_DIRECTION_OUTPUT)
 			queue_buffer(this, port, b);
 
-		spa_log_debug(this->log, "%p: port %d:%d buffer:%d n_data:%d data:%p maxsize:%d",
+		spa_log_debug(this->log, "%p: port %d:%d buffer:%d n_data:%d data:%p maxsize:%"PRIu64,
 				this, direction, port_id, i,
 				buffers[i]->n_datas, d[0].data, d[0].maxsize);
 	}
@@ -825,7 +826,7 @@ static int impl_node_process(void *object)
 		struct spa_io_buffers *inio = inport->io[cycle];
 		struct buffer *inb;
 		struct spa_data *bd;
-		uint32_t size, offs;
+		uint64_t size, offs;
 
 		if (inio->buffer_id >= inport->n_buffers ||
 		    inio->status != SPA_STATUS_HAVE_DATA) {
@@ -842,7 +843,7 @@ static int impl_node_process(void *object)
 		size = SPA_MIN(bd->maxsize - offs, bd->chunk->size);
 		maxsize = SPA_MIN(size, maxsize);
 
-		spa_log_trace_fp(this->log, "%p: mix input %d %p->%p %d %d %d:%d/%d", this,
+		spa_log_trace_fp(this->log, "%p: mix input %d %p->%p %d %d %"PRIu64":%"PRIu64"/%d", this,
 				inport->id, inio, outio, inio->status, inio->buffer_id,
 				offs, size, this->stride);
 

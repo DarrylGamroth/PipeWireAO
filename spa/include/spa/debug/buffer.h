@@ -181,12 +181,12 @@ SPA_API_DEBUG_BUFFER int spa_debugc_buffer(struct spa_debug_context *ctx, int in
 		spa_debugc(ctx, "%*s" "   flags:   %d", indent, "", d->flags);
 		spa_debugc(ctx, "%*s" "   data:    %p", indent, "", d->data);
 		spa_debugc(ctx, "%*s" "   fd:      %" PRIi64, indent, "", d->fd);
-		spa_debugc(ctx, "%*s" "   offset:  %d", indent, "", d->mapoffset);
-		spa_debugc(ctx, "%*s" "   maxsize: %u", indent, "", d->maxsize);
+		spa_debugc(ctx, "%*s" "   offset:  %" PRIu64, indent, "", d->mapoffset);
+		spa_debugc(ctx, "%*s" "   maxsize: %" PRIu64, indent, "", d->maxsize);
 		spa_debugc(ctx, "%*s" "   chunk:   %p", indent, "", d->chunk);
-		spa_debugc(ctx, "%*s" "    offset: %d", indent, "", d->chunk->offset);
-		spa_debugc(ctx, "%*s" "    size:   %u", indent, "", d->chunk->size);
-		spa_debugc(ctx, "%*s" "    stride: %d", indent, "", d->chunk->stride);
+		spa_debugc(ctx, "%*s" "    offset: %" PRIu64, indent, "", d->chunk->offset);
+		spa_debugc(ctx, "%*s" "    size:   %" PRIu64, indent, "", d->chunk->size);
+		spa_debugc(ctx, "%*s" "    stride: %" PRIi64, indent, "", d->chunk->stride);
 	}
 	return 0;
 }

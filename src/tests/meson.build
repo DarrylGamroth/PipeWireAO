@@ -146,6 +146,32 @@ test(
   timeout: 45,
 )
 
+test('pw-test-wide-buffer-protocol',
+  executable('pw-test-wide-buffer-protocol',
+    'test-wide-buffer-protocol.c',
+    include_directories: [includes_inc],
+    dependencies: [pipewire_dep]))
+
+wide_buffer_client = executable(
+  'pw-test-wide-buffer-client',
+  'test-wide-buffer-client.c',
+  dependencies: [pipewire_dep],
+)
+test(
+  'pw-test-wide-buffer-remote',
+  find_program('python3'),
+  args: [
+    files('test-wide-buffer-remote.py'),
+    pipewire_exec.full_path(),
+    pwao_link.full_path(),
+    wide_buffer_client.full_path(),
+  ],
+  depends: pipewire_daemon_required_modules +
+    [spa_support_lib, pipewire_exec, pwao_link, wide_buffer_client],
+  env: polling_remote_env,
+  timeout: 90,
+)
+
 ndarray_filter_remote_filter = executable(
   'pw-test-ndarray-filter-remote-filter',
   'test-ndarray-filter-remote-filter.c',

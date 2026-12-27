@@ -64,9 +64,9 @@ PWTEST(buffer_abi_types)
 
 PWTEST(buffer_abi_sizes)
 {
-#if defined(__x86_64__) && defined(__LP64__)
-	pwtest_int_eq(sizeof(struct spa_chunk), 16U);
-	pwtest_int_eq(sizeof(struct spa_data), 40U);
+#if (defined(__x86_64__) || defined(__aarch64__)) && defined(__LP64__)
+	pwtest_int_eq(sizeof(struct spa_chunk), 32U);
+	pwtest_int_eq(sizeof(struct spa_data), 48U);
 	pwtest_int_eq(sizeof(struct spa_buffer), 24U);
 
 	pwtest_int_eq(sizeof(struct spa_meta), 16U);

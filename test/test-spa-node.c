@@ -12,10 +12,10 @@
 
 PWTEST(node_io_abi_sizes)
 {
-#if defined(__x86_64__) && defined(__LP64__)
+#if (defined(__x86_64__) || defined(__aarch64__)) && defined(__LP64__)
 	pwtest_int_eq(sizeof(struct spa_io_buffers), 8U);
-	pwtest_int_eq(sizeof(struct spa_io_memory), 16U);
-	pwtest_int_eq(sizeof(struct spa_io_range), 16U);
+	pwtest_int_eq(sizeof(struct spa_io_memory), 24U);
+	pwtest_int_eq(sizeof(struct spa_io_range), 24U);
 	pwtest_int_eq(sizeof(struct spa_io_clock), 160U);
 	pwtest_int_eq(sizeof(struct spa_io_latency), 24U);
 	pwtest_int_eq(sizeof(struct spa_io_sequence), 16U);

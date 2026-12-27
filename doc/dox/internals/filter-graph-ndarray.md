@@ -89,11 +89,15 @@ process lifetime MUST set `SPA_FGN_PLUGIN_FLAG_RETAIN_LIBRARY`. The host MUST
 then keep that library mapped until process termination. Such a plugin MUST
 bound retained registry state per mapped library, not per graph or instance.
 
+ABI v9 uses the 64-bit SPA buffer layout. The host MUST reject ABI v8 even
+when the descriptor has the same size. The data and chunk records reached
+through a buffer pointer have changed. See the [layout tests](../../../test/test-spa-buffer-layout.c).
+
 Descriptor growth MUST be append-only and gated by `struct_size`. The host
-MUST accept ABI-v8 descriptors with the original descriptor prefix ending
+MUST accept ABI-v9 descriptors with the original descriptor prefix ending
 after `process()` and MUST only read a tail field when its complete size fits.
 The process-thread preparation and prepared-metadata callbacks are optional.
-The ABI-v8 `process_flags` field is optional and defaults to zero when absent.
+The ABI-v9 `process_flags` field is optional and defaults to zero when absent.
 The host MUST reject descriptors that advertise unknown bits in that field.
 
 ### FGN-FORMAT-001 — Exact per-port ndarray meaning
@@ -1124,7 +1128,7 @@ reconstruction. Property and parameter updates targeting their nodes return
 `-EBUSY` before plugin preparation.
 
 The extension uses `spa_fgn_group_node` from `ndarray-plugin.h`. It does not
-change plugin ABI 8. Before interpreting an instance, check that its
+change plugin ABI 9. Before interpreting an instance, check that its
 `descriptor` belongs to the plugin. The dynamic loader can also resolve
 extension symbols in a dependency. Nodes occur in host
 processing order. Input and output arrays use direction-specific port

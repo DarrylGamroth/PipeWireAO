@@ -176,7 +176,7 @@ spa_debugc_fgn_graph(struct spa_debug_context *ctx, int indent,
 					return res;
 				spa_debug_fgn_shape(port.format, shape, sizeof(shape));
 				spa_debugc(ctx, "%*s%s[%" PRIu32 "] %s id=%" PRIu32
-						" flags=0x%08" PRIx32 ": %s%s %s, %" PRIu32
+						" flags=0x%08" PRIx32 ": %s%s %s, %" PRIu64
 						" bytes", indent + 6, "", direction_name, j,
 						port.info->name, port.info->index, port.info->flags,
 						spa_debug_fgn_element_type_name(
@@ -219,8 +219,8 @@ spa_debugc_fgn_graph(struct spa_debug_context *ctx, int indent,
 				if (direction == SPA_DIRECTION_OUTPUT) {
 					spa_debugc(ctx, "%*sconsumers=%" PRIu32,
 							indent + 8, "", port.n_consumers);
-					spa_debugc(ctx, "%*sbuffer: allocated=%" PRIu32
-							" internal=%" PRIu32 " bytes",
+					spa_debugc(ctx, "%*sbuffer: allocated=%" PRIu64
+							" internal=%" PRIu64 " bytes",
 							indent + 8, "", port.allocated_buffer_bytes,
 							port.internal_buffer_bytes);
 				}

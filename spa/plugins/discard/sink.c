@@ -28,7 +28,7 @@
 #define MAX_BUFFERS 64u
 #define NODE_NAME_SIZE 256u
 #define NODE_DESCRIPTION_SIZE 256u
-#define BUFFER_SIZE_TEXT_SIZE 16u
+#define BUFFER_SIZE_TEXT_SIZE 21u
 #define FNV1A_OFFSET_BASIS UINT64_C(14695981039346656037)
 
 struct input_port {
@@ -69,7 +69,7 @@ struct impl {
 	char minimum_buffer_size_text[BUFFER_SIZE_TEXT_SIZE];
 	struct input_port input;
 	struct metrics metrics;
-	uint32_t minimum_buffer_size;
+	uint64_t minimum_buffer_size;
 	bool started;
 };
 
@@ -407,12 +407,12 @@ static struct spa_pod *build_port_param(struct impl *self, uint32_t id,
 				SPA_PARAM_BUFFERS_blocks,
 				SPA_POD_CHOICE_RANGE_Int(1, 0, INT32_MAX),
 				SPA_PARAM_BUFFERS_size,
-				SPA_POD_CHOICE_RANGE_Int(
-						(int32_t)self->minimum_buffer_size,
-						(int32_t)self->minimum_buffer_size,
-						INT32_MAX),
+				SPA_POD_CHOICE_RANGE_Long(
+						(int64_t)self->minimum_buffer_size,
+						(int64_t)self->minimum_buffer_size,
+						INT64_MAX),
 				SPA_PARAM_BUFFERS_stride,
-				SPA_POD_CHOICE_RANGE_Int(0, 0, INT32_MAX),
+				SPA_POD_CHOICE_RANGE_Long(INT64_C(0), INT64_C(0), INT64_MAX),
 				SPA_PARAM_BUFFERS_align,
 				SPA_POD_CHOICE_RANGE_Int(1, 1, INT32_MAX),
 				SPA_PARAM_BUFFERS_dataType,
@@ -674,7 +674,7 @@ static void record_buffer(struct impl *self, const struct spa_buffer *buffer)
 		const struct spa_data *data = &buffer->datas[i];
 
 		const uint8_t *payload = data->data;
-		uint32_t offset, size, byte;
+		uint64_t offset, size, byte;
 
 		if (data->chunk == NULL)
 			continue;
@@ -819,8 +819,8 @@ static int init(const struct spa_handle_factory *factory,
 				node_description)) < 0)
 		return res;
 	if (minimum_buffer_size != NULL &&
-			(!spa_atou32(minimum_buffer_size, &self->minimum_buffer_size, 10) ||
-			 self->minimum_buffer_size > INT32_MAX))
+			(!spa_atou64(minimum_buffer_size, &self->minimum_buffer_size, 10) ||
+			 self->minimum_buffer_size > INT64_MAX))
 		return -EINVAL;
 	if (self->minimum_buffer_size != 0 &&
 			(res = copy_string(self->minimum_buffer_size_text,

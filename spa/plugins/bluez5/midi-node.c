@@ -1587,9 +1587,9 @@ next:
 				SPA_TYPE_OBJECT_ParamBuffers, id,
 				SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(2, 1, MAX_BUFFERS),
 				SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(1),
-				SPA_PARAM_BUFFERS_size,	   SPA_POD_CHOICE_RANGE_Int(
-					4096, 4096, INT32_MAX),
-				SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(1));
+				SPA_PARAM_BUFFERS_size,	   SPA_POD_CHOICE_RANGE_Long(
+					INT64_C(4096), INT64_C(4096), (int64_t)INT32_MAX),
+				SPA_PARAM_BUFFERS_stride,  SPA_POD_Long(INT64_C(1)));
 		break;
 
 	case SPA_PARAM_Meta:

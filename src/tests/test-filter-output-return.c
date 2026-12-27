@@ -217,6 +217,28 @@ static void test_filter_time(void)
 	spa_assert_se(time.now == 123 && time.delay == 0 && time.buffered == 0);
 }
 
+#if defined(__linux__) && PTRDIFF_MAX > INT32_MAX
+#include "test-wide-buffer-map.h"
+
+static int use_wide_buffers(void *data, struct spa_buffer **buffers, uint32_t count)
+{
+	struct stream *stream = data;
+
+	return stream_use_buffers(stream->filter, stream, 0, buffers, count);
+}
+
+static void test_wide_mapping(void)
+{
+	struct pw_context context = { .sc_pagesize = sysconf(_SC_PAGESIZE) };
+	struct filter impl = { .context = &context };
+	struct stream stream = { .filter = &impl, .direction = SPA_DIRECTION_INPUT,
+		.flags = PW_FILTER_PORT_FLAG_MAP_BUFFERS };
+
+	spa_hook_list_init(&impl.this.listener_list);
+	check_wide_buffer_map(&stream, use_wide_buffers);
+}
+#endif
+
 int main(int argc, char *argv[])
 {
 	struct filter filter = { 0 };
@@ -234,6 +256,9 @@ int main(int argc, char *argv[])
 	uint32_t index;
 
 	pw_init(&argc, &argv);
+#if defined(__linux__) && PTRDIFF_MAX > INT32_MAX
+	test_wide_mapping();
+#endif
 	test_filter_time();
 	spa_assert_se(offsetof(struct stream, user_data) % _Alignof(max_align_t) == 0);
 	test_timeout();

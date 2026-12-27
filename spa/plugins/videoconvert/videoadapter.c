@@ -500,7 +500,8 @@ static int negotiate_buffers(struct impl *this)
 	struct spa_pod *param;
 	int res;
 	bool follower_alloc, conv_alloc;
-	uint32_t i, offset, size, buffers, blocks, align, flags, stride = 0, types;
+	uint32_t i, offset, buffers, blocks, align, flags, types;
+	int64_t size = 0, stride = 0;
 	uint32_t *aligns, data_flags;
 	struct spa_data *datas;
 	struct spa_meta metas[MAX_METAS];
@@ -560,14 +561,14 @@ static int negotiate_buffers(struct impl *this)
 					SPA_TYPE_OBJECT_ParamBuffers, NULL,
 					SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(&buffers),
 					SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(&blocks),
-					SPA_PARAM_BUFFERS_size,    SPA_POD_Int(&size),
-					SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(&stride),
+					SPA_PARAM_BUFFERS_size,    SPA_POD_Long(&size),
+					SPA_PARAM_BUFFERS_stride,  SPA_POD_Long(&stride),
 					SPA_PARAM_BUFFERS_align,   SPA_POD_OPT_Int(&align),
 					SPA_PARAM_BUFFERS_dataType, SPA_POD_OPT_Int(&types))) < 0)
 				return res;
 		}
 	}
-	if (buffers == 0)
+	if (buffers == 0 || size < 0)
 		return -EINVAL;
 
 	follower_flags = this->follower_port_flags;
@@ -585,7 +586,7 @@ static int negotiate_buffers(struct impl *this)
 	if (this->async)
 		buffers = SPA_MAX(2u, buffers);
 
-	spa_log_info(this->log, "%p: buffers:%d, blocks:%d, size:%d, stride:%d align:%d %d:%d",
+	spa_log_info(this->log, "%p: buffers:%d, blocks:%d, size:%"PRId64", stride:%"PRId64" align:%d %d:%d",
 			this, buffers, blocks, size, stride, align, follower_alloc, conv_alloc);
 
 	align = SPA_MAX(align, this->max_align);

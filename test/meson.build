@@ -143,6 +143,12 @@ test('test-videotestsrc',
 )
 endif
 endif
+test('test-spa-buffer-layout',
+    executable('test-spa-buffer-layout',
+               'test-spa-buffer-layout.c',
+               dependencies: [spa_dep])
+)
+
 test('test-spa',
     executable('test-spa',
                'test-spa-buffer.c',

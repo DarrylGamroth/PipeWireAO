@@ -123,7 +123,7 @@ static void on_add_buffer(void *_data, void *_port_data, struct pw_buffer *buffe
 
 	/* truncate to the right size */
 	if (ftruncate(d[0].fd, d[0].maxsize) < 0) {
-		pw_log_error("can't truncate to %d: %m", d[0].maxsize);
+		pw_log_error("can't truncate to %"PRIu64": %m", d[0].maxsize);
 		return;
 	}
 }

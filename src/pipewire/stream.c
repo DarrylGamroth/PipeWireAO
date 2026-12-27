@@ -29,17 +29,17 @@
 PW_LOG_TOPIC_EXTERN(log_stream);
 #define PW_LOG_TOPIC_DEFAULT log_stream
 
+#include "pipewire/buffer-map.h"
+
 #define MAX_BUFFERS	64u
 #define MAX_VALUES	256u
 
 #define MASK_BUFFERS	(MAX_BUFFERS-1)
 
-static bool mlock_warned = false;
-
 struct buffer {
 	struct pw_buffer this;
 	uint32_t id;
-#define BUFFER_FLAG_MAPPED	(1 << 0)
+	struct pw_plane_map *maps;
 #define BUFFER_FLAG_DEQUEUED	(1 << 1)
 #define BUFFER_FLAG_ADDED	(1 << 2)
 	uint32_t flags;
@@ -803,58 +803,10 @@ static int impl_port_enum_params(void *object, int seq,
 	return enum_params(object, true, seq, id, start, num, filter);
 }
 
-static int map_data(struct stream *impl, struct spa_data *data, int prot)
-{
-	void *ptr;
-	struct pw_map_range range;
-
-	if (pw_map_range_init(&range, data->mapoffset, data->maxsize, impl->context->sc_pagesize) < 0) {
-		pw_log_error("%p: invalid buffer map range", impl);
-		return -EOVERFLOW;
-	}
-
-	ptr = mmap(NULL, range.size, prot, MAP_SHARED, data->fd, range.offset);
-	if (ptr == MAP_FAILED) {
-		pw_log_error("%p: failed to mmap buffer mem: %m", impl);
-		return -errno;
-	}
-
-	data->data = SPA_PTROFF(ptr, range.start, void);
-	pw_log_debug("%p: fd %"PRIi64" mapped %d %d %p", impl, data->fd,
-			range.offset, range.size, data->data);
-
-	if (impl->allow_mlock && mlock(data->data, data->maxsize) < 0) {
-		if (errno != ENOMEM || !mlock_warned) {
-			pw_log(impl->warn_mlock ? SPA_LOG_LEVEL_WARN : SPA_LOG_LEVEL_DEBUG,
-					"%p: Failed to mlock memory %p %u: %s", impl,
-					data->data, data->maxsize,
-					errno == ENOMEM ?
-					"This is not a problem but for best performance, "
-					"consider increasing RLIMIT_MEMLOCK" : strerror(errno));
-			mlock_warned |= errno == ENOMEM;
-		}
-	}
-	return 0;
-}
-
-static int unmap_data(struct stream *impl, struct spa_data *data)
-{
-	struct pw_map_range range;
-
-	if (pw_map_range_init(&range, data->mapoffset, data->maxsize, impl->context->sc_pagesize) < 0)
-		return -EOVERFLOW;
-
-	if (munmap(SPA_PTROFF(data->data, -range.start, void), range.size) < 0)
-		pw_log_warn("%p: failed to unmap: %m", impl);
-
-	pw_log_debug("%p: fd %"PRIi64" unmapped", impl, data->fd);
-	return 0;
-}
-
 static void clear_buffers(struct pw_stream *stream)
 {
 	struct stream *impl = SPA_CONTAINER_OF(stream, struct stream, this);
-	uint32_t i, j;
+	uint32_t i;
 
 	pw_log_debug("%p: clear buffers %d", stream, impl->n_buffers);
 
@@ -864,16 +816,7 @@ static void clear_buffers(struct pw_stream *stream)
 		if (SPA_FLAG_IS_SET(b->flags, BUFFER_FLAG_ADDED))
 			pw_stream_emit_remove_buffer(stream, &b->this);
 
-		if (SPA_FLAG_IS_SET(b->flags, BUFFER_FLAG_MAPPED)) {
-			for (j = 0; j < b->this.buffer->n_datas; j++) {
-				struct spa_data *d = &b->this.buffer->datas[j];
-				if (SPA_FLAG_IS_SET(d->flags, SPA_DATA_FLAG_MAPPABLE)) {
-					pw_log_debug("%p: clear buffer %d mem",
-							stream, b->id);
-					unmap_data(impl, d);
-				}
-			}
-		}
+		pw_buffer_unmap_planes(b->this.buffer, &b->maps);
 	}
 	impl->n_buffers = 0;
 	if (impl->direction == SPA_DIRECTION_INPUT) {
@@ -1009,8 +952,9 @@ static int impl_port_use_buffers(void *object,
 {
 	struct stream *impl = object;
 	struct pw_stream *stream = &impl->this;
-	uint32_t i, j, impl_flags = impl->flags;
-	int res, size = 0;
+	uint32_t i, impl_flags = impl->flags;
+	uint64_t size = 0;
+	int res;
 
 	pw_log_debug("%p: port:%d.%d buffers:%u disconnecting:%d", impl,
 			direction, port_id, n_buffers, impl->disconnecting);
@@ -1024,40 +968,21 @@ static int impl_port_use_buffers(void *object,
 		return -ENOSPC;
 
 	for (i = 0; i < n_buffers; i++) {
-		int buf_size = 0;
 		struct buffer *b = &impl->buffers[i];
 
 		b->flags = 0;
 		b->id = i;
-
 		if (SPA_FLAG_IS_SET(impl_flags, PW_STREAM_FLAG_MAP_BUFFERS)) {
-			for (j = 0; j < buffers[i]->n_datas; j++) {
-				struct spa_data *d = &buffers[i]->datas[j];
-				if (d->data == NULL && SPA_FLAG_IS_SET(d->flags, SPA_DATA_FLAG_MAPPABLE)) {
-					int prot = 0;
-					if (SPA_FLAG_IS_SET(d->flags, SPA_DATA_FLAG_READABLE))
-						prot |= PROT_READ;
-					if (SPA_FLAG_IS_SET(d->flags, SPA_DATA_FLAG_WRITABLE))
-						prot |= PROT_WRITE;
-					if ((res = map_data(impl, d, prot)) < 0)
-						return res;
-					SPA_FLAG_SET(b->flags, BUFFER_FLAG_MAPPED);
-				}
-				else if (d->type == SPA_DATA_MemPtr && d->data == NULL) {
-					pw_log_error("%p: invalid buffer mem", stream);
-					return -EINVAL;
-				}
-				buf_size += d->maxsize;
-				pw_log_debug("%p:  data:%d type:%d flags:%08x size:%d", stream, j,
-						d->type, d->flags, d->maxsize);
+			res = pw_buffer_map_planes(buffers[i], &b->maps,
+					impl->context->sc_pagesize, impl->allow_mlock, impl->warn_mlock, &size);
+			if (res < 0) {
+				pw_log_error("%p: cannot map buffer %u: %s", impl, i, spa_strerror(res));
+				for (uint32_t j = 0; j <= i; j++)
+					pw_buffer_unmap_planes(buffers[j], &impl->buffers[j].maps);
+				return res;
 			}
-			if (size > 0 && buf_size != size) {
-				pw_log_error("%p: invalid buffer size %d", stream, buf_size);
-				return -EINVAL;
-			} else
-				size = buf_size;
 		}
-		pw_log_debug("%p: got buffer id:%d datas:%d mapped size %d", stream, i,
+		pw_log_debug("%p: got buffer id:%d datas:%d mapped size %"PRIu64, stream, i,
 				buffers[i]->n_datas, size);
 	}
 	impl->n_buffers = n_buffers;

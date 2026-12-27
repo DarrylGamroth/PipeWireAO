@@ -3,6 +3,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include <errno.h>
+#include <inttypes.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
@@ -475,11 +476,11 @@ next:
 			SPA_TYPE_OBJECT_ParamBuffers, id,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(1, 1, MAX_BUFFERS),
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Int(
-								this->quantum_limit * this->stride,
-								16 * this->stride,
-								INT32_MAX),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(this->stride));
+			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Long(
+								(int64_t)this->quantum_limit * this->stride,
+								(int64_t)16 * this->stride,
+								(int64_t)INT32_MAX),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Long((int64_t)this->stride));
 		break;
 
 	case SPA_PARAM_Meta:
@@ -784,7 +785,7 @@ impl_node_port_use_buffers(void *object,
 			queue_buffer(this, port, b);
 
 		port->n_buffers++;
-		spa_log_debug(this->log, "%p: port %d:%d buffer:%d n_data:%d data:%p maxsize:%d",
+		spa_log_debug(this->log, "%p: port %d:%d buffer:%d n_data:%d data:%p maxsize:%"PRIu64,
 				this, direction, port_id, i,
 				buffers[i]->n_datas, d[0].data, d[0].maxsize);
 	}
@@ -819,7 +820,8 @@ static int do_port_set_io(struct spa_loop *loop, bool async, uint32_t seq,
 		if (port->direction == SPA_DIRECTION_INPUT &&
 		    port->last_buffer < port->n_buffers) {
 			struct buffer *buf = &port->buffers[port->last_buffer];
-			uint32_t offs, size, order, hist;
+			uint64_t offs, size;
+			uint32_t order, hist;
 			float *s;
 			struct spa_data *bd = &buf->buffer->datas[0];
 			bool fading;
@@ -1029,7 +1031,7 @@ static int impl_node_process(void *object)
 		struct spa_io_buffers *inio;
 		struct buffer *inb = NULL;
 		struct spa_data *bd;
-		uint32_t size, offs;
+		uint64_t size, offs;
 		float *s;
 
 		if (SPA_UNLIKELY((inio = inport->io[cycle]) == NULL)) {
@@ -1054,7 +1056,7 @@ static int impl_node_process(void *object)
 			maxsize = SPA_MIN(maxsize, size);
 			s = SPA_PTROFF(bd->data, offs, float);
 
-			spa_log_trace_fp(this->log, "%p: mix input %d %p->%p %d %d/%d %d:%d/%d %u", this,
+			spa_log_trace_fp(this->log, "%p: mix input %d %p->%p %d %d/%d %"PRIu64":%"PRIu64"/%d %u", this,
 					inport->id, inio, outio, inio->status, inio->buffer_id, inport->n_buffers,
 					offs, size, (int)sizeof(float),
 					bd->chunk->flags);

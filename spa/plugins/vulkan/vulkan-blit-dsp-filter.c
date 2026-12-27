@@ -441,8 +441,8 @@ impl_node_port_enum_params(void *object, int seq,
 				SPA_TYPE_OBJECT_ParamBuffers, id,
 				SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(2, 1, MAX_BUFFERS),
 				SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(blocks),
-				SPA_PARAM_BUFFERS_size,  SPA_POD_Int(size),
-				SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(stride),
+				SPA_PARAM_BUFFERS_size,  SPA_POD_Long((int64_t)size),
+				SPA_PARAM_BUFFERS_stride,  SPA_POD_Long((int64_t)stride),
 				SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1<<SPA_DATA_MemPtr));
 		}
 

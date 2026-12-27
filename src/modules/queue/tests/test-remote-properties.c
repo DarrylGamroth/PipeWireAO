@@ -468,7 +468,7 @@ static void endpoint_add_buffer(void *user_data, struct pw_buffer *buffer)
 {
 	struct endpoint *endpoint = user_data;
 	buffer->user_data = (void *)(uintptr_t)++endpoint->buffers;
-	printf("buffer-added endpoint=%s ordinal=%u bytes=%u", pw_stream_get_name(endpoint->stream),
+	printf("buffer-added endpoint=%s ordinal=%u bytes=%"PRIu64, pw_stream_get_name(endpoint->stream),
 		endpoint->buffers, buffer->buffer->n_datas ? buffer->buffer->datas[0].maxsize : 0);
 	for (uint32_t i = 0; i < buffer->buffer->n_metas; i++)
 		printf(" meta=%u/%u", buffer->buffer->metas[i].type, buffer->buffer->metas[i].size);
@@ -538,8 +538,8 @@ static void endpoint_param_changed(void *user_data, uint32_t id, const struct sp
 	if (id != SPA_PARAM_Format || param == NULL) return;
 	params[count++] = spa_pod_builder_add_object(&builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
 		SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(3), SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-		SPA_PARAM_BUFFERS_size, SPA_POD_Int(PAYLOAD_WORDS * (int32_t)sizeof(uint16_t)),
-		SPA_PARAM_BUFFERS_stride, SPA_POD_Int(SAMPLE_STRIDE), SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
+		SPA_PARAM_BUFFERS_size, SPA_POD_Long((int64_t)PAYLOAD_WORDS * (int64_t)sizeof(uint16_t)),
+		SPA_PARAM_BUFFERS_stride, SPA_POD_Long((int64_t)SAMPLE_STRIDE), SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
 		SPA_PARAM_BUFFERS_metaType, SPA_POD_Int(1u << SPA_META_Header),
 		SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1u << SPA_DATA_MemFd));
 	params[count++] = spa_pod_builder_add_object(&builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
@@ -626,7 +626,7 @@ static struct pw_proxy *create_link(struct test_data *data,
 			output_node) >= 0);
 	CHECK(pw_properties_setf(properties, PW_KEY_LINK_INPUT_NODE, "%u",
 			input_node) >= 0);
-	link = pw_core_create_object(data->core, "link-factory",
+	link = pw_core_create_object(data->core, PW_LINK_FACTORY,
 			PW_TYPE_INTERFACE_Link, PW_VERSION_LINK,
 			&properties->dict, 0);
 	pw_properties_free(properties);

@@ -2294,7 +2294,7 @@ static void clean_transport(struct client *c)
 
 static int client_node_transport(void *data,
                            int readfd, int writefd,
-			   uint32_t mem_id, uint32_t offset, uint32_t size)
+			   uint32_t mem_id, uint64_t offset, uint64_t size)
 {
 	struct client *c = (struct client *) data;
 
@@ -2452,8 +2452,8 @@ static void queue_memmap_free(struct client *c, struct pw_memmap *mem)
 static int client_node_set_io(void *data,
 			uint32_t id,
 			uint32_t mem_id,
-			uint32_t offset,
-			uint32_t size)
+			uint64_t offset,
+			uint64_t size)
 {
 	struct client *c = (struct client *) data;
 	struct pw_memmap *old, *mm;
@@ -2675,24 +2675,24 @@ static int param_buffers(struct client *c, struct port *p,
 			SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(1, 1, MAX_BUFFERS),
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_STEP_Int(
-								c->max_frames * sizeof(float),
-								sizeof(float),
-								INT32_MAX,
-								sizeof(float)),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(p->object->port.type_id == TYPE_ID_AUDIO ?
-									sizeof(float) : 1));
+			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_STEP_Long(
+								(int64_t)c->max_frames * (int64_t)sizeof(float),
+								(int64_t)(sizeof(float)),
+								(int64_t)INT32_MAX,
+								(int64_t)(sizeof(float))),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_Long((int64_t)(p->object->port.type_id == TYPE_ID_AUDIO ?
+									sizeof(float) : 1)));
 		break;
 	case TYPE_ID_VIDEO:
 		*param = spa_pod_builder_add_object(b,
 			SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(1, 1, MAX_BUFFERS),
 			SPA_PARAM_BUFFERS_blocks,  SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Int(
-								320 * 240 * 4 * 4,
-								0,
-								INT32_MAX),
-			SPA_PARAM_BUFFERS_stride,  SPA_POD_CHOICE_RANGE_Int(4, 4, INT32_MAX));
+			SPA_PARAM_BUFFERS_size,    SPA_POD_CHOICE_RANGE_Long(
+								(int64_t)320 * 240 * 4 * 4,
+								INT64_C(0),
+								(int64_t)INT32_MAX),
+			SPA_PARAM_BUFFERS_stride,  SPA_POD_CHOICE_RANGE_Long(INT64_C(4), INT64_C(4), (int64_t)INT32_MAX));
 		break;
 	default:
 		return -EINVAL;
@@ -3081,14 +3081,14 @@ static int client_node_port_use_buffers(void *data,
 		b->n_mem = 0;
 		b->mem[b->n_mem++] = mm;
 
-		pw_log_debug("%p: add buffer id:%u offset:%u size:%u map:%p ptr:%p",
+		pw_log_debug("%p: add buffer id:%u offset:%"PRIu64" size:%"PRIu64" map:%p ptr:%p",
 				c, buffers[i].mem_id, buffers[i].offset,
 				buffers[i].size, mm, mm->ptr);
 
 		offset = 0;
 		for (j = 0; j < buf->n_metas; j++) {
 			struct spa_meta *m = &buf->metas[j];
-			offset += SPA_ROUND_UP_N(m->size, 8);
+			offset += SPA_ROUND_UP_N((uint64_t)m->size, 8);
 		}
 
 		b->n_datas = SPA_MIN(buf->n_datas, MAX_BUFFER_DATAS);
@@ -3128,13 +3128,13 @@ static int client_node_port_use_buffers(void *data,
 				b->mem[b->n_mem++] = bmm;
 				d->data = bmm->ptr;
 
-				pw_log_debug("%p: data %d %u -> fd %d %d",
+				pw_log_debug("%p: data %d %u -> fd %d %"PRIu64,
 						c, j, bm->id, bm->fd, d->maxsize);
 			} else if (d->type == SPA_DATA_MemPtr) {
-				int offs = SPA_PTR_TO_INT(d->data);
+				uint64_t offs = (uintptr_t)d->data;
 				d->data = SPA_PTROFF(mm->ptr, offs, void);
 				d->fd = -1;
-				pw_log_debug("%p: data %d %u -> mem %p %d",
+				pw_log_debug("%p: data %d %u -> mem %p %"PRIu64,
 						c, j, b->id, d->data, d->maxsize);
 			} else {
 				pw_log_warn("unknown buffer data type %d", d->type);
@@ -3142,7 +3142,7 @@ static int client_node_port_use_buffers(void *data,
 			if (c->allow_mlock && mlock(d->data, d->maxsize) < 0) {
 				if (errno != ENOMEM  || !mlock_warned) {
 					pw_log(c->warn_mlock ? SPA_LOG_LEVEL_WARN : SPA_LOG_LEVEL_DEBUG,
-						"%p: Failed to mlock memory %p %u: %s", c,
+						"%p: Failed to mlock memory %p %"PRIu64": %s", c,
 						d->data, d->maxsize,
 						errno == ENOMEM ?
 						"This is not a problem but for best performance, "
@@ -3174,8 +3174,8 @@ static int client_node_port_set_io(void *data,
                              uint32_t mix_id,
                              uint32_t id,
                              uint32_t mem_id,
-                             uint32_t offset,
-                             uint32_t size)
+                             uint64_t offset,
+                             uint64_t size)
 {
 	struct client *c = (struct client *) data;
 	struct port *p = GET_PORT(c, direction, port_id);
@@ -3297,8 +3297,8 @@ static int client_node_set_activation(void *data,
                              uint32_t node_id,
                              int signalfd,
                              uint32_t mem_id,
-                             uint32_t offset,
-                             uint32_t size)
+                             uint64_t offset,
+                             uint64_t size)
 {
 	struct client *c = (struct client *) data;
 	struct pw_memmap *mm;
@@ -3322,10 +3322,10 @@ static int client_node_set_activation(void *data,
 	}
 
 	if (c->node_id == node_id) {
-		pw_log_debug("%p: our activation %u: %u %u %u %p", c, node_id,
+		pw_log_debug("%p: our activation %u: %u %"PRIu64" %"PRIu64" %p", c, node_id,
 				mem_id, offset, size, ptr);
 	} else {
-		pw_log_debug("%p: set activation %u: %u %u %u %p", c, node_id,
+		pw_log_debug("%p: set activation %u: %u %"PRIu64" %"PRIu64" %p", c, node_id,
 				mem_id, offset, size, ptr);
 	}
 
@@ -4493,7 +4493,7 @@ jack_client_t * jack_client_open (const char *client_name,
 	pw_properties_set(client->props, PW_KEY_NODE_TRANSPORT_SYNC, "true");
 
 	client->node = pw_core_create_object(client->core,
-				"client-node",
+				PW_CLIENT_NODE_FACTORY,
 				PW_TYPE_INTERFACE_ClientNode,
 				PW_VERSION_CLIENT_NODE,
 				&client->props->dict,

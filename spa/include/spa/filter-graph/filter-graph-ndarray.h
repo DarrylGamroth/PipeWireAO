@@ -21,7 +21,7 @@ struct spa_fgn_graph;
 /** Device extension for fixed complete frames inheriting the first data input metadata.
  * No host callback or fallback is permitted after device preparation.
  * Callback addresses and stream are borrowed until the host waits. */
-typedef int (*spa_fgn_device_copy_t)(uint64_t, uint64_t, uint64_t, uint32_t);
+typedef int (*spa_fgn_device_copy_t)(uint64_t, uint64_t, uint64_t, uint64_t);
 struct spa_fgn_device_port {
 	uint64_t address, bytes;
 };
@@ -49,7 +49,7 @@ struct spa_fgn_device {
 typedef int (*spa_fgn_prepare_device_t)(const struct spa_fgn_group_node *,
 		struct spa_fgn_device *);
 int spa_fgn_graph_prepare_device(struct spa_fgn_graph *graph, void *data,
-		int (*scratch)(void *, uint32_t, uint64_t *), spa_fgn_device_copy_t copy);
+		int (*scratch)(void *, uint64_t, uint64_t *), spa_fgn_device_copy_t copy);
 int spa_fgn_graph_process_device(struct spa_fgn_graph *graph,
 		struct spa_buffer *const inputs[], uint32_t n_inputs,
 		struct spa_buffer *const outputs[], uint32_t n_outputs, uint64_t stream);
@@ -111,7 +111,7 @@ struct spa_fgn_graph_port_info {
 	uint32_t port_ordinal;
 	const struct spa_fgn_port_info *info;
 	const struct spa_fgn_format *format;
-	uint32_t payload_bytes;
+	uint64_t payload_bytes;
 	/** Direction-local external graph port, or SPA_ID_INVALID. */
 	uint32_t external_index;
 	/** Source execution index for a linked input, or SPA_ID_INVALID. */
@@ -121,9 +121,9 @@ struct spa_fgn_graph_port_info {
 	/** Number of linked inputs consuming this output; zero for an input. */
 	uint32_t n_consumers;
 	/** Graph-owned payload storage for this output; zero for an input. */
-	uint32_t allocated_buffer_bytes;
+	uint64_t allocated_buffer_bytes;
 	/** Storage used internally when this output is not externally supplied. */
-	uint32_t internal_buffer_bytes;
+	uint64_t internal_buffer_bytes;
 	uint32_t reserved;
 };
 

@@ -322,7 +322,7 @@ gst_pipewire_sink_update_params (GstPipeWireSink *sink)
   spa_pod_builder_init (&b, buffer, sizeof (buffer));
   spa_pod_builder_push_object (&b, &f, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
   spa_pod_builder_add (&b,
-      SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Int(size, size, INT32_MAX),
+      SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Long((int64_t)size, (int64_t)size, (int64_t)INT32_MAX),
       0);
   if (sink->is_rawvideo) {
     /* MUST have n_datas == n_planes */
@@ -339,7 +339,7 @@ gst_pipewire_sink_update_params (GstPipeWireSink *sink)
   }
 
   spa_pod_builder_add (&b,
-      SPA_PARAM_BUFFERS_stride,  SPA_POD_CHOICE_RANGE_Int(0, 0, INT32_MAX),
+      SPA_PARAM_BUFFERS_stride,  SPA_POD_CHOICE_RANGE_Long(INT64_C(0), INT64_C(0), (int64_t)INT32_MAX),
       /* At this stage, we will request as many buffers as we _might_ need as
        * the default, since we can't grow the pool once this is set */
       SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(

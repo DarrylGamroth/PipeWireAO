@@ -1,5 +1,5 @@
 schema_version = 1
-specification_baseline = "Native 3.0 / FGN ABI8 independent metadata implementation; prior FGN evidence retains its recorded revision"
+specification_baseline = "PipeWireAO v4.0.13 with B-002 / FGN ABI9. Prior FGN evidence retains its recorded revision."
 specification_files = ["doc/dox/internals/filter-graph-ndarray.md", "doc/dox/internals/acquisition-metadata.md"]
 
 [[requirements]]
@@ -9,15 +9,16 @@ parent_or_rationale = "Language-neutral ndarray plugins"
 owner = "FGN ABI"
 applicability = "mandatory"
 claimed_surfaces = ["C", "Rust"]
-closure_obligations = ["ABI version", "layout", "append-only descriptor extension", "descriptor lifetime", "loader rejection", "declared process-lifetime retention"]
+closure_obligations = ["ABI version", "ABI-v9 SPA buffer layout", "layout", "append-only descriptor extension", "descriptor lifetime", "loader rejection", "declared process-lifetime retention"]
 implementation_state = "implemented"
-implementation_links = ["spa/include/spa/filter-graph/ndarray-plugin.h", "spa/include/spa/filter-graph/ndarray-executor.h", "spa/plugins/filter-graph/filter-graph-ndarray.c"]
+implementation_links = ["spa/include/spa/filter-graph/ndarray-plugin.h", "spa/include/spa/filter-graph/ndarray-executor.h", "spa/plugins/filter-graph/filter-graph-ndarray.c", "spa/include/spa/buffer/buffer.h", "spa/plugins/filter-graph/plugin_ndarray_example.rs"]
 evidence_state = "partial"
-evidence_links = ["spa/plugins/filter-graph/test-filter-graph-ndarray.c", "spa/plugins/filter-graph/test-filter-graph-ndarray-retain.c", "spa/plugins/filter-graph/benchmark-filter-graph-ndarray-revolt-classic.c"]
-verified_revision = "ABI-v7 retained-registry test against d63bd9e08 plus the test change, 2026-09-08; ABI-v8 process flags against 26526fbba52f plus the sample rejection change"
-verified_environment = "C11 and Rust 1.97.1 on Linux x86_64; retained C plugin repeated under ASan, UBSan, and LeakSanitizer; ABI-v8 process flags tested with GCC 14.2.0 and Meson/Ninja on Linux x86_64"
+evidence_links = ["test/test-spa-buffer-layout.c", "test/test-spa-buffer-layout.jl", "docs/review/buffer-abi-64.md", "spa/plugins/filter-graph/test-filter-graph-ndarray.c", "spa/plugins/filter-graph/test-filter-graph-ndarray-retain.c", "spa/plugins/filter-graph/benchmark-filter-graph-ndarray-revolt-classic.c"]
+verified_revision = "ABI-v9 B-002 on 44409856d6d1, 2026-12-24. ABI-v7 retained-registry test against d63bd9e08 plus the test change, 2026-09-08; ABI-v8 process flags against 26526fbba52f plus the sample rejection change"
+verified_environment = "ABI-v9 on Linux x86_64 and AArch64 (QEMU C and Julia, Rust cross-compile), Clang 19.1.7, Rust 1.101.0 and Julia 1.13.5. Earlier evidence covered C11 and Rust 1.97.1 on Linux x86_64; retained C plugin repeated under ASan, UBSan, and LeakSanitizer; ABI-v8 process flags tested with GCC 14.2.0 and Meson/Ninja on Linux x86_64"
 verified_surfaces = ["C", "Rust"]
-verified_obligations = ["ABI-v7 C/Rust layout", "ABI loader rejection", "original descriptor-prefix loading", "optional appended lifecycle field", "descriptor lifetime", "loader rejection", "declared process-lifetime retention", "ABI-v8 process_flags gated by struct_size", "unknown process flags rejected"]
+verified_obligations = ["ABI-v9 SPA buffer layout", "ABI-v9 C and Rust example plugin entry points accept 9 and reject 8 and 10", "ABI-v7 C/Rust layout", "ABI loader rejection", "original descriptor-prefix loading", "optional appended lifecycle field", "descriptor lifetime", "loader rejection", "declared process-lifetime retention", "ABI-v8 process_flags gated by struct_size", "unknown process flags rejected"]
+remaining_gaps = ["B-005 must requalify the external plugins and generated bindings against the coordinated SDK. ABI-v9 lifetime and loader testing on native AArch64 is outstanding."]
 
 [[requirements]]
 id = "FGN-CONFIG-001"

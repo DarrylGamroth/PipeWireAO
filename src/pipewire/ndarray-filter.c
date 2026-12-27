@@ -26,6 +26,7 @@
 #include <pipewire/keys.h>
 #include <pipewire/ndarray-dmabuf.h>
 #include <pipewire/ndarray-rdma.h>
+#include <pipewire/ndarray-row-view.h>
 #include <pipewire/main-loop.h>
 #include <pipewire/ndarray-filter.h>
 #include <pipewire/pipewire.h>
@@ -87,6 +88,7 @@ struct memory_region {
 struct pw_ndarray_filter;
 
 struct ndarray_port {
+	struct ndarray_row_view row_view;
 	struct pw_ndarray_filter *filter;
 	uint32_t index;
 	uint32_t data_index;
@@ -100,7 +102,7 @@ struct ndarray_port {
 	uint32_t propagation;
 	struct spa_meta_requirement *metas;
 	size_t size;
-	int32_t stride;
+	int64_t stride;
 	void *filter_port;
 	_Atomic(struct pw_buffer *) pending_parameter;
 	_Atomic bool parameter_scheduled;
@@ -314,7 +316,7 @@ static void ingress_trace_dump(struct ingress_trace *trace)
 #endif
 
 static int checked_format_size(const struct pw_ndarray_filter_format *format,
-		size_t *size, int32_t *stride)
+		size_t *size, int64_t *stride)
 {
 	size_t elements = 1, bytes, contiguous;
 	uint32_t element_size, axis, i;
@@ -340,10 +342,10 @@ static int checked_format_size(const struct pw_ndarray_filter_format *format,
 	axis = format->layout == SPA_NDARRAY_LAYOUT_ROW_MAJOR
 		? format->n_dimensions - 1 : 0;
 	contiguous = (size_t)format->shape[axis] * element_size;
-	if (bytes > INT32_MAX || contiguous > INT32_MAX)
+	if (bytes > PTRDIFF_MAX || contiguous > INT64_MAX)
 		return -EOVERFLOW;
 	*size = bytes;
-	*stride = (int32_t)contiguous;
+	*stride = (int64_t)contiguous;
 	return 0;
 }
 
@@ -582,7 +584,7 @@ static struct spa_pod *build_format(struct spa_pod_builder *builder,
 }
 
 static int build_port_params(struct spa_pod_builder *builder,
-		const struct ndarray_port *port, const struct spa_pod **params, bool mapped)
+		struct ndarray_port *port, const struct spa_pod **params, bool mapped)
 {
 	uint32_t n_params = 3, i;
 	int32_t depth = port->filter->stage ? pw_rdma_stage_depth(port->filter->stage) : 64;
@@ -590,11 +592,16 @@ static int build_port_params(struct spa_pod_builder *builder,
 
 	params[0] = build_format(builder, SPA_PARAM_EnumFormat, &port->format);
 	spa_pod_builder_push_object(builder, &frame, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
+	port->row_view = ndarray_row_view_init(
+			port->direction == SPA_DIRECTION_INPUT && (port->filter->flags & PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS) &&
+			!port->filter->stage && !mapped && !(port->flags & PW_NDARRAY_FILTER_PORT_FLAG_PARAMETER),
+			port->format.schema, port->format.element_type, port->format.layout,
+			port->format.n_dimensions, port->size, port->stride);
+	ndarray_add_buffer_size(builder, &port->row_view);
 	spa_pod_builder_add(builder,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(SPA_MIN(4, depth), 2, depth),
 			SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size, SPA_POD_Int((int32_t)port->size),
-			SPA_PARAM_BUFFERS_stride, SPA_POD_Int(port->stride),
+			SPA_PARAM_BUFFERS_stride, SPA_POD_Long((int64_t)port->stride),
 			SPA_PARAM_BUFFERS_dataType,
 			SPA_POD_CHOICE_FLAGS_Int(port->filter->stage ? 1u << SPA_DATA_DmaBuf : ndarray_memory_types(mapped)), 0);
 	spa_pod_builder_add(builder, SPA_PARAM_BUFFERS_metaType,
@@ -740,7 +747,8 @@ static int collect_buffer_regions(struct pw_buffer *pw_buffer,
 	payload = (uintptr_t)data->data + data->chunk->offset;
 	if (payload % element_size != 0)
 		return -EINVAL;
-	if (!output && (data->chunk->size < port->size ||
+	if (!output && (!ndarray_row_view_valid(&port->row_view, buffer) ||
+	    data->chunk->size < port->size ||
 	    data->chunk->size > data->maxsize - data->chunk->offset))
 		return -EMSGSIZE;
 	for (i = 0; i < buffer->n_metas; i++) {
@@ -826,7 +834,7 @@ static int project_buffer(struct pw_buffer *pw_buffer,
 	memset(view, 0, sizeof(*view));
 	view->struct_size = sizeof(*view);
 	view->data = SPA_PTROFF(data->data, data->chunk->offset, void);
-	view->size = (uint32_t)port->size;
+	view->size = port->size;
 	view->capacity = data->maxsize - data->chunk->offset;
 
 	view->n_metas = buffer->n_metas;
@@ -878,7 +886,7 @@ static void commit_output(const struct ndarray_port *port,
 		const struct pw_ndarray_filter_buffer *view SPA_UNUSED)
 {
 	struct spa_data *data = &pw_buffer->buffer->datas[0];
-	data->chunk->size = (uint32_t)port->size;
+	data->chunk->size = port->size;
 	data->chunk->stride = port->stride;
 	data->chunk->flags = 0;
 }

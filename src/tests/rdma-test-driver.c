@@ -70,7 +70,10 @@ CUresult cuPointerSetAttribute(const void *value, CUpointer_attribute a, CUdevic
 }
 CUresult cuMemsetD8Async(CUdeviceptr p, unsigned char value, size_t bytes, CUstream stream)
 {
-	memset((void *)(uintptr_t)p, value, bytes);
+	/* Pool allocation starts with a fresh zeroed anonymous mapping. Keep
+	 * large test allocations sparse until their memfds replace the pages. */
+	if (value != 0 || bytes <= UINT32_MAX)
+		memset((void *)(uintptr_t)p, value, bytes);
 	return CUDA_SUCCESS;
 }
 CUresult cuMemGetHandleForAddressRange(void *out, CUdeviceptr p, size_t bytes,

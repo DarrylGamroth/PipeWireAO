@@ -29,6 +29,9 @@ extern "C" {
 
 #define PW_FACTORY_PERM_MASK		PW_PERM_R|PW_PERM_M
 
+#define PW_LINK_FACTORY			"link-factory"
+#define PW_SPA_NODE_FACTORY		"spa-node-factory"
+
 #define PW_VERSION_FACTORY		3
 struct pw_factory;
 

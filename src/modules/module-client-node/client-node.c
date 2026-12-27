@@ -388,7 +388,8 @@ static int impl_node_set_io(void *object, uint32_t id, void *data, size_t size)
 {
 	struct impl *impl = object;
 	struct pw_memmap *mm, *old;
-	uint32_t memid, mem_offset, mem_size;
+	uint32_t memid;
+	uint64_t mem_offset, mem_size;
 	uint32_t tag[5] = { impl->node_id, id, };
 
 	if (impl->this.flags & 1)
@@ -702,7 +703,8 @@ static int do_port_set_io(struct impl *impl,
 			  uint32_t mix_id,
 			  uint32_t id, void *data, size_t size)
 {
-	uint32_t memid, mem_offset, mem_size;
+	uint32_t memid;
+	uint64_t mem_offset, mem_size;
 	struct port *port;
 	struct mix *mix;
 	uint32_t tag[5] = { impl->node_id, direction, port_id, mix_id, id };
@@ -765,6 +767,59 @@ impl_node_port_set_io(void *object,
 	return -EINVAL;
 }
 
+/* Check the whole range before importing blocks or dropping old views. */
+static int buffer_range(struct pw_mempool *pool, struct spa_buffer *buf,
+		struct pw_client_node_buffer *range)
+{
+	struct pw_memblock *mem;
+	void *base;
+	uint64_t offset, size;
+	uint32_t j;
+
+	if (buf->n_metas > 64 || buf->n_datas > 256)
+		return -ENOSPC;
+	if (buf->n_metas > 0)
+		base = buf->metas[0].data;
+	else if (buf->n_datas > 0)
+		base = buf->datas[0].chunk;
+	else
+		return -EINVAL;
+
+	mem = pw_mempool_find_ptr(pool, base);
+	if (mem == NULL || mem->map == NULL || (uintptr_t)base < (uintptr_t)mem->map->ptr)
+		return -EINVAL;
+	offset = (uintptr_t)base - (uintptr_t)mem->map->ptr;
+	if (offset > INT64_MAX)
+		return -EOVERFLOW;
+	size = (uint64_t)buf->n_datas * sizeof(struct spa_chunk);
+	for (j = 0; j < buf->n_metas; j++) {
+		uint64_t bytes = SPA_ROUND_UP_N((uint64_t)buf->metas[j].size, 8);
+		if (spa_overflow_add(size, bytes, &size))
+			return -EOVERFLOW;
+	}
+	for (j = 0; j < buf->n_datas; j++) {
+		struct spa_data *d = &buf->datas[j];
+		uint64_t relative;
+
+		if (d->type != SPA_DATA_MemPtr)
+			continue;
+		if ((uintptr_t)d->data < (uintptr_t)base)
+			return -EINVAL;
+		relative = (uintptr_t)d->data - (uintptr_t)base;
+		if (relative > INT64_MAX || d->maxsize > INT64_MAX - relative)
+			return -EOVERFLOW;
+		size = SPA_MAX(size, relative + d->maxsize);
+	}
+	if (size > INT64_MAX - offset)
+		return -EOVERFLOW;
+	if (offset > mem->map->size || size > mem->map->size - offset)
+		return -EINVAL;
+	range->mem_id = mem->id;
+	range->offset = offset;
+	range->size = size;
+	return 0;
+}
+
 static int
 do_port_use_buffers(struct impl *impl,
 		    enum spa_direction direction,
@@ -793,13 +848,17 @@ do_port_use_buffers(struct impl *impl,
 	if ((mix = find_mix(p, mix_id)) == NULL)
 		return -EINVAL;
 
-	clear_buffers(impl, mix);
-
-	if (n_buffers > 0) {
-		mb = alloca(n_buffers * sizeof(struct pw_client_node_buffer));
-	} else {
-		mb = NULL;
+	if (n_buffers > 64)
+		return -ENOSPC;
+	mb = n_buffers ? alloca(n_buffers * sizeof(*mb)) : NULL;
+	if (impl->resource && !p->destroyed) {
+		for (i = 0; i < n_buffers; i++) {
+			int res = buffer_range(impl->context_pool, buffers[i], &mb[i]);
+			if (res < 0)
+				return res;
+		}
 	}
+	clear_buffers(impl, mix);
 
 	if (impl->resource == NULL)
 		return n_buffers == 0 ? 0 : -EIO;
@@ -838,39 +897,17 @@ do_port_use_buffers(struct impl *impl,
 	for (i = 0; i < n_buffers; i++) {
 		struct buffer *b = &mix->buffers[i];
 		struct pw_memblock *mem, *m;
-		void *baseptr, *endptr;
+		void *baseptr;
 
 		b->outbuf = buffers[i];
 		memcpy(&b->buffer, buffers[i], sizeof(struct spa_buffer));
 		b->buffer.datas = b->datas;
 		b->buffer.metas = b->metas;
 
-		if (buffers[i]->n_metas > 0)
-			baseptr = buffers[i]->metas[0].data;
-		else if (buffers[i]->n_datas > 0)
-			baseptr = buffers[i]->datas[0].chunk;
-		else
+		mem = pw_mempool_find_id(impl->context_pool, mb[i].mem_id);
+		if (mem == NULL)
 			return -EINVAL;
-
-		if ((mem = pw_mempool_find_ptr(impl->context_pool, baseptr)) == NULL)
-			return -EINVAL;
-
-		endptr = SPA_PTROFF(baseptr, buffers[i]->n_datas * sizeof(struct spa_chunk), void);
-		for (j = 0; j < buffers[i]->n_metas; j++) {
-			endptr = SPA_PTROFF(endptr, SPA_ROUND_UP_N(buffers[i]->metas[j].size, 8), void);
-		}
-		for (j = 0; j < buffers[i]->n_datas; j++) {
-			struct spa_data *d = &buffers[i]->datas[j];
-			if (d->type == SPA_DATA_MemPtr) {
-				if ((m = pw_mempool_find_ptr(impl->context_pool, d->data)) == NULL ||
-				    m != mem)
-					return -EINVAL;
-				endptr = SPA_MAX(endptr, SPA_PTROFF(d->data, d->maxsize, void));
-			}
-		}
-		if (endptr > SPA_PTROFF(baseptr, mem->size, void))
-			return -EINVAL;
-
+		baseptr = SPA_PTROFF(mem->map->ptr, mb[i].offset, void);
 		m = pw_mempool_import_block(impl->client_pool, mem);
 		if (m == NULL)
 			return -errno;
@@ -879,9 +916,7 @@ do_port_use_buffers(struct impl *impl,
 
 		mb[i].buffer = &b->buffer;
 		mb[i].mem_id = m->id;
-		mb[i].offset = SPA_PTRDIFF(baseptr, mem->map->ptr);
-		mb[i].size = SPA_PTRDIFF(endptr, baseptr);
-		pw_log_debug("%p: buffer %d %d %d %d", impl, i, mb[i].mem_id,
+		pw_log_debug("%p: buffer %u %u %"PRIu64" %"PRIu64, impl, i, mb[i].mem_id,
 				mb[i].offset, mb[i].size);
 
 		b->buffer.n_metas = buffers[i]->n_metas;
@@ -926,7 +961,7 @@ do_port_use_buffers(struct impl *impl,
 			}
 			case SPA_DATA_MemPtr:
 				pw_log_debug("mem %d %zd", j, SPA_PTRDIFF(d->data, baseptr));
-				b->datas[j].data = SPA_INT_TO_PTR(SPA_PTRDIFF(d->data, baseptr));
+				b->datas[j].data = (void *)((uintptr_t)d->data - (uintptr_t)baseptr);
 				SPA_FLAG_CLEAR(b->datas[j].flags, SPA_DATA_FLAG_MAPPABLE);
 				break;
 			default:
@@ -1159,7 +1194,7 @@ static int client_node_port_buffers(void *data,
 			b->datas[j].flags = flags;
 			b->datas[j].fd = d->fd;
 
-			pw_log_debug(" data %d type:%d fl:%08x fd:%d, offs:%d max:%d",
+			pw_log_debug(" data %d type:%d fl:%08x fd:%d, offs:%"PRIu64" max:%"PRIu64,
 					j, d->type, flags, (int) d->fd, d->mapoffset,
 					d->maxsize);
 		}
@@ -1811,6 +1846,12 @@ struct pw_impl_client_node *pw_impl_client_node_new(struct pw_resource *resource
 	struct pw_context *context = pw_impl_client_get_context(client);
 	int res;
 
+	/* A client interpreting a different shared chunk layout cannot attach. */
+	if (resource->version != PW_VERSION_CLIENT_NODE) {
+		res = -ENOTSUP;
+		goto error_exit_cleanup;
+	}
+
 	impl = calloc(1, sizeof(struct impl));
 	if (impl == NULL) {
 		res = -errno;
@@ -1864,12 +1905,6 @@ struct pw_impl_client_node *pw_impl_client_node_new(struct pw_resource *resource
 
 	this->node->remote = true;
 	this->flags = 0;
-	if (resource->version < PW_VERSION_CLIENT_NODE) {
-		pw_log_warn("detected old client version %d", resource->version);
-		if (resource->version < 6)
-			this->node->rt.target.activation->client_version = 0;
-	}
-
 	pw_resource_add_listener(this->resource,
 				&impl->resource_listener,
 				&resource_events,

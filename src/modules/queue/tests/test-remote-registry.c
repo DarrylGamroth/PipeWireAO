@@ -245,7 +245,7 @@ static void on_global(void *user_data, uint32_t id, uint32_t permissions,
 		return;
 	watch->id = id;
 	watch->node = pw_registry_bind(data->registry, id,
-			PW_TYPE_INTERFACE_Node, SPA_MIN(version, PW_VERSION_NODE), 0);
+			PW_TYPE_INTERFACE_Node, SPA_MIN(version, (uint32_t)PW_VERSION_NODE), 0);
 	CHECK(watch->node != NULL);
 	pw_node_add_listener(watch->node, &watch->listener, &node_events, watch);
 }
@@ -506,8 +506,8 @@ static void create_endpoint(struct test_data *data, struct endpoint *endpoint,
 			SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(3),
 			SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
 			SPA_PARAM_BUFFERS_size,
-			SPA_POD_Int(PAYLOAD_WORDS * (int32_t)sizeof(uint32_t)),
-			SPA_PARAM_BUFFERS_stride, SPA_POD_Int(sizeof(uint32_t)),
+			SPA_POD_Long((int64_t)PAYLOAD_WORDS * (int64_t)sizeof(uint32_t)),
+			SPA_PARAM_BUFFERS_stride, SPA_POD_Long((int64_t)(sizeof(uint32_t))),
 			SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
 			SPA_PARAM_BUFFERS_dataType,
 			SPA_POD_CHOICE_FLAGS_Int(1u << SPA_DATA_MemFd));
@@ -535,7 +535,7 @@ static struct pw_proxy *create_link(struct test_data *data,
 			output_node) >= 0);
 	CHECK(pw_properties_setf(properties, PW_KEY_LINK_INPUT_NODE, "%u",
 			input_node) >= 0);
-	link = pw_core_create_object(data->core, "link-factory",
+	link = pw_core_create_object(data->core, PW_LINK_FACTORY,
 			PW_TYPE_INTERFACE_Link, PW_VERSION_LINK,
 			&properties->dict, 0);
 	pw_properties_free(properties);
