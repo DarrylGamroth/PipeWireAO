@@ -24,6 +24,7 @@
 #include <spa/utils/string.h>
 
 #include <pipewire/keys.h>
+#include <pipewire/ndarray-control.h>
 #include <pipewire/ndarray-dmabuf.h>
 #include <pipewire/ndarray-rdma.h>
 #include <pipewire/ndarray-row-view.h>
@@ -1877,24 +1878,17 @@ static void filter_param_changed(void *data, void *port_data,
 		}
 		if (res == -ENOENT)
 			goto reset_control;
-		if (filter->requested_state != PW_AO_RUN_CONTROL_STATE_UNKNOWN) {
+		res = ndarray_admit_run(&request, filter->actual_state,
+				&filter->requested_state, &filter->last_request_token);
+		if (res < 0) {
 			publish_run_control_status_or_fail(filter, request.token,
-					-EBUSY, filter->actual_state);
+					res, filter->actual_state);
 			return;
 		}
-		if (request.token <= filter->last_request_token) {
-			publish_run_control_status_or_fail(filter, request.token,
-					request.token == filter->last_request_token
-						? -EALREADY : -ESTALE,
-					filter->actual_state);
-			return;
-		}
-		filter->last_request_token = request.token;
-		if (request.requested_state == filter->actual_state) {
+		if (res == 0) {
 			complete_run_control(filter, 0, filter->actual_state);
 			return;
 		}
-		filter->requested_state = request.requested_state;
 		res = pw_filter_set_active(filter->filter,
 				request.requested_state ==
 				PW_AO_RUN_CONTROL_STATE_RUNNING);
@@ -1929,20 +1923,12 @@ reset_control:
 		}
 		if (res == -ENOENT)
 			goto owner_properties;
-		if (request.token <= filter->last_reset_token) {
-			publish_reset_control_status_or_fail(filter, request.token,
-					request.token == filter->last_reset_token
-						? -EALREADY : -ESTALE);
+		res = ndarray_admit_reset(&request, filter->actual_state,
+				filter->requested_state, &filter->last_reset_token);
+		if (res < 0) {
+			publish_reset_control_status_or_fail(filter, request.token, res);
 			return;
 		}
-		if (filter->actual_state != PW_AO_RUN_CONTROL_STATE_STOPPED ||
-		    filter->requested_state != PW_AO_RUN_CONTROL_STATE_UNKNOWN) {
-			filter->last_reset_token = request.token;
-			publish_reset_control_status_or_fail(filter, request.token,
-					-EBUSY);
-			return;
-		}
-		filter->last_reset_token = request.token;
 		if (filter->completion_enabled && pw_filter_completion_pending(filter->filter)) {
 			res = -EAGAIN;
 		} else {

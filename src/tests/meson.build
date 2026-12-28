@@ -17,6 +17,7 @@ test_apps = [
   'test-ndarray-filter-metadata-admission',
   'test-ndarray-filter-buffer-metadata',
   'test-ndarray-filter-publication',
+  'test-ndarray-control',
   'test-ndarray-filter-chain-parameter',
   'test-run-control',
   'test-polling-data-loop',
@@ -360,12 +361,15 @@ test(
     pipewire_exec.full_path(),
     ndarray_filter_props_filter.full_path(),
     ndarray_filter_props_client.full_path(),
+    spa_filter_graph_plugin_ndarray_example.full_path(),
   ],
   depends: pipewire_daemon_required_modules + [
     spa_support_lib,
     pipewire_exec,
     ndarray_filter_props_filter,
     ndarray_filter_props_client,
+    pipewire_module_ndarray_filter_chain,
+    spa_filter_graph_plugin_ndarray_example,
   ],
   env: polling_remote_env,
   timeout: 30,
@@ -398,6 +402,16 @@ test('pw-test-ndarray-arrival-merge-stall', ndarray_arrival_merge,
   depends : ndarray_arrival_merge_deps,
   env : ndarray_arrival_merge_env,
 )
+
+test('pw-test-ndarray-chain-control',
+  executable('pw-test-ndarray-chain-control', 'test-ndarray-control.c',
+    c_args : ['-DTEST_CHAIN'],
+    include_directories : [configinc],
+    dependencies : [spa_dep, dl_lib, mathlib, pipewire_dep, pthread_lib],
+    link_with : ndarray_filter_graph),
+  args : [spa_filter_graph_plugin_ndarray_example.full_path()],
+  depends : [spa_support_lib, spa_filter_graph_plugin_ndarray_example],
+  env : polling_remote_env)
 
 ndarray_filter_chain_props = executable(
   'pw-test-ndarray-filter-chain-props',

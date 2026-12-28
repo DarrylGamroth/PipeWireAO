@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <spa/param/props.h>
@@ -16,6 +17,7 @@
 #include <spa/utils/result.h>
 
 #include <pipewire/pipewire.h>
+#include <pipewire/impl-module.h>
 #include <pipewire/run-control.h>
 
 enum phase {
@@ -31,6 +33,7 @@ struct test_data {
 	struct pw_core *core;
 	struct pw_registry *registry;
 	struct pw_node *node;
+	struct pw_impl_module *chain;
 	struct spa_hook core_listener;
 	struct spa_hook registry_listener;
 	struct spa_hook node_listener;
@@ -177,10 +180,11 @@ static void request_next_phase(struct test_data *data)
 		fail(data, "could not update node Props");
 		return;
 	}
-	(void)send_sync(data);
+	if (!data->chain)
+		(void)send_sync(data);
 }
 
-static bool parse_owner_props(const struct spa_pod *param, float *gain)
+static bool parse_owner_props(const struct spa_pod *param, bool chain, float *gain)
 {
 	const struct spa_pod_prop *params;
 	struct spa_pod_parser parser;
@@ -197,8 +201,12 @@ static bool parse_owner_props(const struct spa_pod *param, float *gain)
 		return false;
 	while (spa_pod_parser_get_string(&parser, &name) == 0 &&
 	       spa_pod_parser_get_pod(&parser, &value) == 0) {
-		if (!spa_streq(name, "owner:gain") || found ||
-		    spa_pod_get_float(value, gain) < 0)
+		if (!spa_streq(name, chain ? "scale:gain" : "owner:gain")) {
+			if (chain)
+				continue;
+			return false;
+		}
+		if (found || spa_pod_get_float(value, gain) < 0)
 			return false;
 		found = true;
 	}
@@ -211,6 +219,21 @@ static void node_param(void *userdata, int seq, uint32_t id,
 {
 	struct test_data *data = userdata;
 
+	/* A Core sync can beat the module's deferred publication. Wait for
+	 * the subscribed status, then verify a fresh enumeration separately. */
+	if (data->chain && !data->enumerating && id == SPA_PARAM_Props && param != NULL) {
+		struct pw_ao_run_control_status run;
+		struct pw_ao_reset_control_status reset;
+
+		if ((data->phase == PHASE_OWNER_REFRESH &&
+		     pw_ao_run_control_parse_status(param, &run) == 0 && run.completed_token == 10) ||
+		    (data->phase == PHASE_RUN_COMPLETION &&
+		     pw_ao_reset_control_parse_status(param, &reset) == 0 && reset.completed_token == 20)) {
+			data->phase++;
+			begin_enumeration(data);
+		}
+		return;
+	}
 	if (param == NULL || (id == SPA_PARAM_PropInfo &&
 			seq != data->prop_info_seq) ||
 	    (id == SPA_PARAM_Props && seq != data->props_seq))
@@ -225,7 +248,7 @@ static void node_param(void *userdata, int seq, uint32_t id,
 			return;
 		}
 		data->prop_info_count++;
-		data->have_gain_info |= spa_streq(value, "owner:gain");
+		data->have_gain_info |= spa_streq(value, data->chain ? "scale:gain" : "owner:gain");
 		data->have_offset_info |= spa_streq(value, "owner:offset");
 	} else if (id == SPA_PARAM_Props) {
 		struct pw_ao_run_control_status run_status;
@@ -242,7 +265,7 @@ static void node_param(void *userdata, int seq, uint32_t id,
 			data->have_reset_status = true;
 			data->reset_token = reset_status.completed_token;
 			data->reset_result = reset_status.result;
-		} else if (parse_owner_props(param, &gain)) {
+		} else if (parse_owner_props(param, data->chain != NULL, &gain)) {
 			data->have_owner_props = true;
 			data->observed_gain = gain;
 		} else {
@@ -253,12 +276,12 @@ static void node_param(void *userdata, int seq, uint32_t id,
 
 static void verify_enumeration(struct test_data *data)
 {
-	float expected_gain = data->phase == PHASE_INITIAL ? 1.0f : 2.0f;
+	float expected_gain = data->chain || data->phase == PHASE_INITIAL ? 1.0f : 2.0f;
 	int64_t expected_run = data->phase < PHASE_RUN_COMPLETION ? 0 : 10;
 	int64_t expected_reset = data->phase < PHASE_RESET_COMPLETION ? 0 : 20;
 
-	if (data->prop_info_count != 2 || !data->have_gain_info ||
-	    !data->have_offset_info || data->props_count != 3 ||
+	if ((!data->chain && (data->prop_info_count != 2 || !data->have_offset_info)) ||
+	    !data->have_gain_info || data->props_count != 3 ||
 	    !data->have_owner_props || !data->have_run_status ||
 	    !data->have_reset_status || data->observed_gain != expected_gain ||
 	    data->run_token != expected_run || data->reset_token != expected_reset) {
@@ -276,9 +299,16 @@ static void verify_enumeration(struct test_data *data)
 		fail(data, "public node control status was not successful and stopped");
 		return;
 	}
-	printf("ENUMERATED %s PropInfo=2 Props=3\n", phase_name(data->phase));
+	printf("ENUMERATED %s PropInfo=%u Props=3\n", phase_name(data->phase), data->prop_info_count);
 	fflush(stdout);
 	data->enumerating = false;
+	/* Graph property adoption requires a process cycle. Only issue control
+	 * requests to this inactive graph. */
+	if (data->chain && data->phase == PHASE_INITIAL) {
+		uint32_t ids[] = { SPA_PARAM_Props };
+		spa_assert_se(pw_node_subscribe_params(data->node, ids, SPA_N_ELEMENTS(ids)) >= 0);
+		data->phase = PHASE_OWNER_REFRESH;
+	}
 	request_next_phase(data);
 }
 
@@ -403,6 +433,18 @@ int main(int argc, char *argv[])
 	}
 	pw_registry_add_listener(data.registry, &data.registry_listener,
 			&registry_events, &data);
+	if (argc == 2) {
+		char *args;
+		spa_assert_se(asprintf(&args, "node.name = ndarray-props-filter "
+				"pipewireao.run-control = true pipewireao.reset-control = true "
+				"filter.graph = { nodes = [ { type = ndarray name = scale "
+				"plugin = \"%s\" label = scale-f32 config = { shape = [ 1 ] } } ] "
+				"inputs = [ \"scale:in\" ] outputs = [ ] }", argv[1]) > 0);
+		data.chain = pw_context_load_module(data.context,
+				"libpipewire-module-ndarray-filter-chain", args, NULL);
+		free(args);
+		spa_assert_se(data.chain != NULL);
+	}
 	data.timeout_timer = pw_loop_add_timer(pw_main_loop_get_loop(data.loop),
 			timeout, &data);
 	if (data.timeout_timer == NULL || pw_loop_update_timer(
@@ -415,6 +457,8 @@ int main(int argc, char *argv[])
 	pw_main_loop_run(data.loop);
 
 done:
+	if (data.chain != NULL)
+		pw_impl_module_destroy(data.chain);
 	if (data.node != NULL)
 		pw_proxy_destroy((struct pw_proxy *)data.node);
 	if (data.registry != NULL)

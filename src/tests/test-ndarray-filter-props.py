@@ -60,7 +60,7 @@ def stop(process):
 
 
 def main():
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 5:
         return 2
     paths = {
         "daemon": Path(sys.argv[1]).resolve(),
@@ -114,6 +114,10 @@ def main():
         filter_text = read_log(logs["filter"])
         if filter_result != 0 or "RESULT owner-updates=1 resets=1" not in filter_text:
             raise TestFailure(f"filter failed ({filter_result}):\n{filter_text}")
+        chain = subprocess.run([str(paths["client"]), str(Path(sys.argv[4]).resolve())],
+                               env=environment, text=True, capture_output=True, timeout=12)
+        if chain.returncode or "RESULT public Props surface retained" not in chain.stdout:
+            raise TestFailure(f"chain failed ({chain.returncode}):\n{chain.stdout}{chain.stderr}")
         if daemon.poll() is not None:
             raise TestFailure("daemon exited during public Props proof")
         print("connected ndarray-filter Props surface passed")

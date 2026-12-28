@@ -33,6 +33,7 @@
 #include <spa/utils/string.h>
 
 #include <pipewire/filter.h>
+#include <pipewire/ndarray-control.h>
 #include <pipewire/ndarray-dmabuf.h>
 #include <pipewire/ndarray-rdma.h>
 #include <pipewire/ndarray-row-view.h>
@@ -1564,29 +1565,24 @@ static void filter_param_changed(void *data, void *port_data,
 							res, impl->actual_state);
 				return;
 			}
-			if (impl->requested_state != PW_AO_RUN_CONTROL_STATE_UNKNOWN) {
-				pw_log_warn("run-control request %" PRIi64
-						" rejected while request %" PRIi64 " is pending",
-						request.token, impl->last_request_token);
-				publish_run_control_response(impl, request.token, -EBUSY,
+			res = ndarray_admit_run(&request, impl->actual_state,
+					&impl->requested_state, &impl->last_request_token);
+			if (res < 0) {
+				if (res == -EBUSY)
+					pw_log_warn("run-control request %" PRIi64
+							" rejected while request %" PRIi64 " is pending",
+							request.token, impl->last_request_token);
+				else
+					pw_log_warn("stale or duplicate run-control request %" PRIi64,
+							request.token);
+				publish_run_control_response(impl, request.token, res,
 						impl->actual_state);
 				return;
 			}
-			if (request.token <= impl->last_request_token) {
-				pw_log_warn("stale or duplicate run-control request %" PRIi64,
-						request.token);
-				publish_run_control_response(impl, request.token,
-						request.token == impl->last_request_token
-							? -EALREADY : -ESTALE,
-						impl->actual_state);
-				return;
-			}
-			impl->last_request_token = request.token;
-			if (request.requested_state == impl->actual_state) {
+			if (res == 0) {
 				complete_run_control(impl, 0, impl->actual_state);
 				return;
 			}
-			impl->requested_state = request.requested_state;
 			res = pw_filter_set_active(impl->filter,
 					request.requested_state ==
 					PW_AO_RUN_CONTROL_STATE_RUNNING);
@@ -1621,15 +1617,8 @@ static void filter_param_changed(void *data, void *port_data,
 					}
 					return;
 				}
-				if (reset.token <= impl->last_reset_token)
-					res = reset.token == impl->last_reset_token
-						? -EALREADY : -ESTALE;
-				if (res >= 0 &&
-				    (impl->actual_state != PW_AO_RUN_CONTROL_STATE_STOPPED ||
-				     impl->requested_state != PW_AO_RUN_CONTROL_STATE_UNKNOWN))
-					res = -EBUSY;
-				if (res != -EALREADY && res != -ESTALE)
-					impl->last_reset_token = reset.token;
+				res = ndarray_admit_reset(&reset, impl->actual_state,
+						impl->requested_state, &impl->last_reset_token);
 				if (res >= 0) {
 					pthread_mutex_lock(&impl->control_lock);
 					if (pw_filter_completion_pending(impl->filter)) {
