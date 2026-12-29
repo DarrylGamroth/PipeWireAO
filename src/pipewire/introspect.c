@@ -160,6 +160,41 @@ void pw_core_info_free(struct pw_core_info *info)
 	free(info);
 }
 
+static void merge_params(struct spa_param_info **params, uint32_t *n_params,
+		const struct spa_param_info *update, uint32_t n_update, bool reset)
+{
+	struct spa_param_info *p = NULL;
+	uint32_t i;
+
+	/* A zero-size realloc may free the old list and return NULL. */
+	if (n_update > 0)
+		p = pw_reallocarray(*params, n_update, sizeof(*p));
+	if (p == NULL) {
+		free(*params);
+		*params = NULL;
+		*n_params = 0;
+		return;
+	}
+
+	for (i = 0; i < SPA_MIN(*n_params, n_update); i++) {
+		p[i].id = update[i].id;
+		if (reset)
+			p[i].user = 0;
+		if (p[i].flags != update[i].flags) {
+			p[i].flags = update[i].flags;
+			p[i].user++;
+		}
+	}
+	for (; i < n_update; i++) {
+		spa_zero(p[i]);
+		p[i].id = update[i].id;
+		p[i].flags = update[i].flags;
+		p[i].user = 1;
+	}
+	*params = p;
+	*n_params = n_update;
+}
+
 SPA_EXPORT
 struct pw_node_info *pw_node_info_merge(struct pw_node_info *info,
 		const struct pw_node_info *update, bool reset)
@@ -196,35 +231,9 @@ struct pw_node_info *pw_node_info_merge(struct pw_node_info *info,
 			pw_spa_dict_destroy(info->props);
 		info->props = pw_spa_dict_copy(update->props);
 	}
-	if (update->change_mask & PW_NODE_CHANGE_MASK_PARAMS) {
-		uint32_t i, n_params = update->n_params;
-		void *np;
-
-		np = pw_reallocarray(info->params, n_params, sizeof(struct spa_param_info));
-		if (np == NULL) {
-			free(info->params);
-			info->params = NULL;
-			info->n_params = n_params = 0;
-		}
-		info->params = np;
-
-		for (i = 0; i < SPA_MIN(info->n_params, n_params); i++) {
-			info->params[i].id = update->params[i].id;
-			if (reset)
-				info->params[i].user = 0;
-			if (info->params[i].flags != update->params[i].flags) {
-				info->params[i].flags = update->params[i].flags;
-				info->params[i].user++;
-			}
-		}
-		info->n_params = n_params;
-		for (; i < info->n_params; i++) {
-			spa_zero(info->params[i]);
-			info->params[i].id = update->params[i].id;
-			info->params[i].flags = update->params[i].flags;
-			info->params[i].user = 1;
-		}
-	}
+	if (update->change_mask & PW_NODE_CHANGE_MASK_PARAMS)
+		merge_params(&info->params, &info->n_params,
+				update->params, update->n_params, reset);
 	return info;
 }
 
@@ -270,35 +279,9 @@ struct pw_port_info *pw_port_info_merge(struct pw_port_info *info,
 			pw_spa_dict_destroy(info->props);
 		info->props = pw_spa_dict_copy(update->props);
 	}
-	if (update->change_mask & PW_PORT_CHANGE_MASK_PARAMS) {
-		uint32_t i, n_params = update->n_params;
-		void *np;
-
-		np = pw_reallocarray(info->params, n_params, sizeof(struct spa_param_info));
-		if (np == NULL) {
-			free(info->params);
-			info->params = NULL;
-			info->n_params = n_params = 0;
-		}
-		info->params = np;
-
-		for (i = 0; i < SPA_MIN(info->n_params, n_params); i++) {
-			info->params[i].id = update->params[i].id;
-			if (reset)
-				info->params[i].user = 0;
-			if (info->params[i].flags != update->params[i].flags) {
-				info->params[i].flags = update->params[i].flags;
-				info->params[i].user++;
-			}
-		}
-		info->n_params = n_params;
-		for (; i < info->n_params; i++) {
-			spa_zero(info->params[i]);
-			info->params[i].id = update->params[i].id;
-			info->params[i].flags = update->params[i].flags;
-			info->params[i].user = 1;
-		}
-	}
+	if (update->change_mask & PW_PORT_CHANGE_MASK_PARAMS)
+		merge_params(&info->params, &info->n_params,
+				update->params, update->n_params, reset);
 	return info;
 }
 
@@ -434,35 +417,9 @@ struct pw_device_info *pw_device_info_merge(struct pw_device_info *info,
 			pw_spa_dict_destroy(info->props);
 		info->props = pw_spa_dict_copy(update->props);
 	}
-	if (update->change_mask & PW_DEVICE_CHANGE_MASK_PARAMS) {
-		uint32_t i, n_params = update->n_params;
-		void *np;
-
-		np = pw_reallocarray(info->params, n_params, sizeof(struct spa_param_info));
-		if (np == NULL) {
-			free(info->params);
-			info->params = NULL;
-			info->n_params = n_params = 0;
-		}
-		info->params = np;
-
-		for (i = 0; i < SPA_MIN(info->n_params, n_params); i++) {
-			info->params[i].id = update->params[i].id;
-			if (reset)
-				info->params[i].user = 0;
-			if (info->params[i].flags != update->params[i].flags) {
-				info->params[i].flags = update->params[i].flags;
-				info->params[i].user++;
-			}
-		}
-		info->n_params = n_params;
-		for (; i < info->n_params; i++) {
-			spa_zero(info->params[i]);
-			info->params[i].id = update->params[i].id;
-			info->params[i].flags = update->params[i].flags;
-			info->params[i].user = 1;
-		}
-	}
+	if (update->change_mask & PW_DEVICE_CHANGE_MASK_PARAMS)
+		merge_params(&info->params, &info->n_params,
+				update->params, update->n_params, reset);
 	return info;
 }
 
