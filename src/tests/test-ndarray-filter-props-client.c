@@ -94,14 +94,9 @@ static int send_sync(struct test_data *data)
 	return 0;
 }
 
-static void begin_enumeration(struct test_data *data)
+static void reset_props(struct test_data *data)
 {
-	int result;
-
-	data->prop_info_count = 0;
 	data->props_count = 0;
-	data->have_gain_info = false;
-	data->have_offset_info = false;
 	data->have_owner_props = false;
 	data->have_run_status = false;
 	data->have_reset_status = false;
@@ -111,6 +106,16 @@ static void begin_enumeration(struct test_data *data)
 	data->run_result = -1;
 	data->reset_result = -1;
 	data->actual_state = PW_AO_RUN_CONTROL_STATE_UNKNOWN;
+}
+
+static void begin_enumeration(struct test_data *data)
+{
+	int result;
+
+	reset_props(data);
+	data->prop_info_count = 0;
+	data->have_gain_info = false;
+	data->have_offset_info = false;
 	data->enumerating = true;
 	result = pw_node_enum_params(data->node, 0,
 			SPA_PARAM_PropInfo, 0, UINT32_MAX, NULL);
@@ -180,8 +185,7 @@ static void request_next_phase(struct test_data *data)
 		fail(data, "could not update node Props");
 		return;
 	}
-	if (!data->chain)
-		(void)send_sync(data);
+	data->phase++;
 }
 
 static bool parse_owner_props(const struct spa_pod *param, bool chain, float *gain)
@@ -213,30 +217,19 @@ static bool parse_owner_props(const struct spa_pod *param, bool chain, float *ga
 	return found;
 }
 
+static void verify_snapshot(struct test_data *data);
+
 static void node_param(void *userdata, int seq, uint32_t id,
 		uint32_t index SPA_UNUSED, uint32_t next SPA_UNUSED,
 		const struct spa_pod *param)
 {
 	struct test_data *data = userdata;
 
-	/* A Core sync can beat the module's deferred publication. Wait for
-	 * the subscribed status, then verify a fresh enumeration separately. */
-	if (data->chain && !data->enumerating && id == SPA_PARAM_Props && param != NULL) {
-		struct pw_ao_run_control_status run;
-		struct pw_ao_reset_control_status reset;
-
-		if ((data->phase == PHASE_OWNER_REFRESH &&
-		     pw_ao_run_control_parse_status(param, &run) == 0 && run.completed_token == 10) ||
-		    (data->phase == PHASE_RUN_COMPLETION &&
-		     pw_ao_reset_control_parse_status(param, &reset) == 0 && reset.completed_token == 20)) {
-			data->phase++;
-			begin_enumeration(data);
-		}
-		return;
-	}
-	if (param == NULL || (id == SPA_PARAM_PropInfo &&
-			seq != data->prop_info_seq) ||
-	    (id == SPA_PARAM_Props && seq != data->props_seq))
+	/* A standalone reset can publish a second owner refresh. Only
+	 * replies to our enum requests count towards the retained set. */
+	if (param == NULL || (data->enumerating &&
+	    ((id == SPA_PARAM_PropInfo && seq != data->prop_info_seq) ||
+	     (id == SPA_PARAM_Props && seq != data->props_seq))))
 		return;
 	if (id == SPA_PARAM_PropInfo) {
 		const struct spa_pod_prop *name = spa_pod_find_prop(param, NULL,
@@ -270,25 +263,32 @@ static void node_param(void *userdata, int seq, uint32_t id,
 			data->observed_gain = gain;
 		} else {
 			fail(data, "unknown Props object from public node proxy");
+			return;
 		}
+		/* An observer sync can beat publication on the owner connection. */
+		if (!data->enumerating && data->props_count == 3)
+			verify_snapshot(data);
 	}
 }
 
-static void verify_enumeration(struct test_data *data)
+static void verify_snapshot(struct test_data *data)
 {
 	float expected_gain = data->chain || data->phase == PHASE_INITIAL ? 1.0f : 2.0f;
 	int64_t expected_run = data->phase < PHASE_RUN_COMPLETION ? 0 : 10;
 	int64_t expected_reset = data->phase < PHASE_RESET_COMPLETION ? 0 : 20;
 
-	if ((!data->chain && (data->prop_info_count != 2 || !data->have_offset_info)) ||
-	    !data->have_gain_info || data->props_count != 3 ||
+	if (data->enumerating && (!data->have_gain_info ||
+	    (!data->chain && (data->prop_info_count != 2 || !data->have_offset_info)))) {
+		fail(data, "public node PropInfo enumeration incomplete");
+		return;
+	}
+	if (data->props_count != 3 ||
 	    !data->have_owner_props || !data->have_run_status ||
 	    !data->have_reset_status || data->observed_gain != expected_gain ||
 	    data->run_token != expected_run || data->reset_token != expected_reset) {
-		fprintf(stderr, "%s enumeration incomplete: PropInfo=%u gain-info=%u "
-				"offset-info=%u Props=%u owner=%u run=%lld reset=%lld gain=%g\n",
-				phase_name(data->phase), data->prop_info_count,
-				data->have_gain_info, data->have_offset_info, data->props_count,
+		fprintf(stderr, "%s %s incomplete: Props=%u owner=%u run=%lld reset=%lld gain=%g\n",
+				phase_name(data->phase), data->enumerating ? "enumeration" : "subscription",
+				data->props_count,
 				data->have_owner_props, (long long)data->run_token,
 				(long long)data->reset_token, (double)data->observed_gain);
 		fail(data, "public node parameter surface was not retained");
@@ -299,16 +299,25 @@ static void verify_enumeration(struct test_data *data)
 		fail(data, "public node control status was not successful and stopped");
 		return;
 	}
-	printf("ENUMERATED %s PropInfo=%u Props=3\n", phase_name(data->phase), data->prop_info_count);
+	printf("%s %s Props=3\n", data->enumerating ? "ENUMERATED" : "SUBSCRIBED",
+			phase_name(data->phase));
 	fflush(stdout);
-	data->enumerating = false;
-	/* Graph property adoption requires a process cycle. Only issue control
-	 * requests to this inactive graph. */
-	if (data->chain && data->phase == PHASE_INITIAL) {
-		uint32_t ids[] = { SPA_PARAM_Props };
-		spa_assert_se(pw_node_subscribe_params(data->node, ids, SPA_N_ELEMENTS(ids)) >= 0);
-		data->phase = PHASE_OWNER_REFRESH;
+	if (!data->enumerating && data->phase != PHASE_INITIAL) {
+		begin_enumeration(data);
+		return;
 	}
+	reset_props(data);
+	if (data->enumerating && data->phase == PHASE_INITIAL) {
+		uint32_t id = SPA_PARAM_Props;
+		data->enumerating = false;
+		if (pw_node_subscribe_params(data->node, &id, 1) < 0)
+			fail(data, "could not subscribe to Props");
+		return;
+	}
+	data->enumerating = false;
+	/* The inactive graph cannot adopt a new gain before a process cycle. */
+	if (data->chain && data->phase == PHASE_INITIAL)
+		data->phase = PHASE_OWNER_REFRESH;
 	request_next_phase(data);
 }
 
@@ -323,12 +332,7 @@ static void core_done(void *userdata, uint32_t id, int seq)
 		begin_enumeration(data);
 		return;
 	}
-	if (data->enumerating) {
-		verify_enumeration(data);
-		return;
-	}
-	data->phase++;
-	begin_enumeration(data);
+	verify_snapshot(data);
 }
 
 static void core_error(void *userdata, uint32_t id SPA_UNUSED,

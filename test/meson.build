@@ -108,6 +108,21 @@ test('test-loop',
 )
 
 if get_option('spa-plugins').allowed()
+filter_props_deps = pipewire_daemon_required_modules + [pipewire_uninstalled, spa_support_lib]
+filter_props_args = []
+if get_option('audioconvert').allowed()
+  filter_props_deps += [spa_audioconvert_lib]
+  filter_props_args += ['-DTEST_AUDIOCONVERT']
+endif
+test('test-filter-props',
+    executable('test-filter-props',
+               'test-filter-props.c',
+               include_directories: pwtest_inc,
+               dependencies: [spa_dep],
+               c_args: filter_props_args,
+               link_with: pwtest_lib),
+    depends: filter_props_deps)
+
 test('test-context',
     executable('test-context',
                'test-context.c',

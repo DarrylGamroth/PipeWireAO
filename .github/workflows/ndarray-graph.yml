@@ -36,7 +36,7 @@ jobs:
             spa-filter-graph-ndarray-retained-c \
             spa-filter-graph-ndarray-rust pw-test-ndarray-filter-chain-parameter \
             pw-test-run-control pw-test-ndarray-filter-publication \
-            pw-test-ndarray-control pw-test-ndarray-chain-control pw-test-ndarray-filter-props \
+            pw-test-ndarray-control pw-test-ndarray-chain-control pw-test-ndarray-filter-props test-filter-props \
             pw-test-ndarray-filter-chain-rate pw-test-ndarray-filter-chain-feedback \
             pw-test-ndarray-filter-chain-props pw-test-ndarray-filter-chain-buffer-removal \
             pw-test-ndarray-filter-admission pw-test-ndarray-filter-fifo-queued \

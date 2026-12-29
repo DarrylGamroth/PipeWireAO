@@ -134,7 +134,7 @@ foreach alias : pipewire_aliases
   )
 endforeach
 
-custom_target('pipewire-ao-uninstalled',
+pipewire_uninstalled = custom_target('pipewire-ao-uninstalled',
   build_by_default: true,
   install: false,
   input: pipewire_exec,
