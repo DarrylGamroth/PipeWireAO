@@ -212,7 +212,8 @@ context_check_access(void *data, struct pw_impl_client *client)
 	/* Apply rules */
 
 	if (!impl->legacy) {
-		if ((str = pw_properties_get(impl->socket_access, socket)) != NULL)
+		/* pw_context_connect_self() has no listening socket. */
+		if (socket != NULL && (str = pw_properties_get(impl->socket_access, socket)) != NULL)
 			access = str;
 		else
 			access = ACCESS_DEFAULT;

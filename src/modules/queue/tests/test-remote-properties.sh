@@ -15,6 +15,12 @@ if [ "${1:-}" = "--same-loop" ]; then
         "$config" >"$runtime_dir/shared-loop.conf"
     config=$runtime_dir/shared-loop.conf
 fi
+if [ "${1:-}" = "--socket-access" ]; then
+    shift
+    sed "s/libpipewire-module-access }/libpipewire-module-access args = { access.socket = { $remote_name = unrestricted } } }/" \
+        "$config" >"$runtime_dir/socket-access.conf"
+    config=$runtime_dir/socket-access.conf
+fi
 storage=copy
 overflow=drop-oldest
 capacity=1
