@@ -26,6 +26,7 @@
 #include <pipewire/keys.h>
 #include <pipewire/ndarray-control.h>
 #include <pipewire/ndarray-dmabuf.h>
+#include <pipewire/ndarray-fifo.h>
 #include <pipewire/ndarray-rdma.h>
 #include <pipewire/ndarray-row-view.h>
 #include <pipewire/main-loop.h>
@@ -901,9 +902,8 @@ static void recycle_inputs(struct pw_ndarray_filter *filter)
 			if (filter->flags & PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS)
 				ingress_trace_add(filter, 'R', filter->data_inputs[i],
 						filter->input_buffers[i], 0);
-			pw_filter_queue_buffer(filter->data_inputs[i]->filter_port,
-					filter->input_buffers[i]);
-			filter->input_buffers[i] = NULL;
+			ndarray_recycle_input(filter->data_inputs[i]->filter_port,
+					&filter->input_buffers[i]);
 			filter->input_available[i] = false;
 		}
 }
@@ -947,24 +947,6 @@ static void fifo_process_event(void *data, uint64_t count SPA_UNUSED)
 		return;
 	if ((res = pw_filter_trigger_process(filter->filter)) < 0)
 		signal_process_error(filter, res);
-}
-
-static void schedule_fifo_process(struct pw_ndarray_filter *filter)
-{
-	bool expected = false;
-	int res;
-
-	if (!atomic_compare_exchange_strong_explicit(
-			&filter->fifo_process_scheduled, &expected, true,
-			memory_order_acq_rel, memory_order_relaxed))
-		return;
-	res = pw_loop_signal_event(pw_main_loop_get_loop(filter->main_loop),
-			filter->fifo_process_event);
-	if (res < 0) {
-		atomic_store_explicit(&filter->fifo_process_scheduled, false,
-				memory_order_release);
-		signal_process_error(filter, res);
-	}
 }
 
 static int project_parameter_buffer(struct ndarray_port *port,
@@ -1145,6 +1127,7 @@ static void schedule_fifo_backlog(struct pw_ndarray_filter *filter)
 {
 	bool any_input = false, all_inputs = true;
 	uint32_t i;
+	int res;
 
 	for (i = 0; i < filter->n_data_inputs; i++) {
 		bool available = dequeue_fifo_input(filter, filter->data_inputs[i]);
@@ -1156,7 +1139,10 @@ static void schedule_fifo_backlog(struct pw_ndarray_filter *filter)
 	    ((filter->flags & PW_NDARRAY_FILTER_FLAG_INDEPENDENT_INPUTS)
 		? !any_input : !all_inputs))
 		return;
-	schedule_fifo_process(filter);
+	res = ndarray_schedule_fifo_process(pw_main_loop_get_loop(filter->main_loop),
+			filter->fifo_process_event, &filter->fifo_process_scheduled);
+	if (res < 0)
+		signal_process_error(filter, res);
 }
 
 static void dequeue_parameter(struct ndarray_port *port)

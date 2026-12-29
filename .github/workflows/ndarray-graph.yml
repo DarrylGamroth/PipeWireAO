@@ -39,4 +39,8 @@ jobs:
             pw-test-ndarray-control pw-test-ndarray-chain-control pw-test-ndarray-filter-props \
             pw-test-ndarray-filter-chain-rate pw-test-ndarray-filter-chain-feedback \
             pw-test-ndarray-filter-chain-props pw-test-ndarray-filter-chain-buffer-removal \
+            pw-test-ndarray-filter-admission pw-test-ndarray-filter-fifo-queued \
+            pw-test-ndarray-filter-fifo-periodic pw-test-ndarray-filter-fifo-no-backlog \
+            pw-test-ndarray-filter-chain-fifo-ready \
+            pw-test-ndarray-filter-chain-fifo-queued pw-test-ndarray-filter-chain-fifo-periodic \
             pw-test-ndarray-filter-chain-teardown

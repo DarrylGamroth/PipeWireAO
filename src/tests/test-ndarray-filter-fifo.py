@@ -5,6 +5,7 @@
 
 """Observe a finite native FIFO burst and output-return-driven backlog recovery."""
 
+import argparse
 import csv
 import importlib.util
 import io
@@ -46,6 +47,8 @@ def check_trace(directory, callbacks):
     if any(int(row["result"]) != 0 for row in records):
         raise remote.TestFailure("native helper trace records an operation failure")
     for index in range(callbacks):
+        if len({rows[index]["native_slot"] for rows in (dequeued, given, ended, recycled)}) != 1:
+            raise remote.TestFailure("standalone input loan identity changed")
         if not given[index]["activation"] == ended[index]["activation"] == recycled[index]["activation"]:
             raise remote.TestFailure("one input crossed callback activation boundaries")
     for index in range(1, len(dequeued)):
@@ -55,11 +58,45 @@ def check_trace(directory, callbacks):
         raise remote.TestFailure("OUTPUT_UNAVAILABLE output was published or output order changed")
 
 
+def check_chain(text):
+    # Capture the slot before passing each loan back to PipeWire.
+    rows = {"D": [], "R": [], "O": []}
+    callbacks = []
+    activation = 0
+    for line in text.splitlines():
+        if line == "NATIVE_ACTIVATION":
+            activation += 1
+        elif line.startswith("CALLBACK "):
+            callbacks.append(activation)
+        elif line.startswith("LOAN "):
+            _, event, cycle, slot, frame, offset = line.split()
+            rows[event].append((int(cycle), slot, int(frame), int(offset)))
+    expected = [(100 + i // 4, 2 * (i % 4)) for i in range(8)]
+    for event, loans in rows.items():
+        identities = expected[1:] if event == "O" else expected
+        if [row[2:] for row in loans] != identities:
+            raise remote.TestFailure(f"chain {event} identities differ")
+    if len(callbacks) != 8 or any(
+            not previous <= row[0] <= current
+            for row, previous, current in zip(rows["D"], [0] + callbacks, callbacks)):
+        raise remote.TestFailure("chain dequeued outside the one-loan callback window")
+    if [row[1] for row in rows["D"]] != [row[1] for row in rows["R"]]:
+        raise remote.TestFailure("chain returned the wrong input loan")
+    if ([row[0] for row in rows["R"]] != callbacks or
+            [row[0] for row in rows["O"]] != callbacks[1:] or
+            len(set(callbacks)) != 8):
+        raise remote.TestFailure("chain callback, publication or recycle cycle differs")
+
+
 def main():
-    if len(sys.argv) not in (5, 6) or (len(sys.argv) == 6 and sys.argv[5] != "--expect-stall"):
-        return 2
-    daemon_path, link_path, filter_path, client_path = map(Path, sys.argv[1:5])
-    expect_stall = len(sys.argv) == 6
+    parser = argparse.ArgumentParser()
+    parser.add_argument("paths", type=Path, nargs=4)
+    parser.add_argument("--chain", type=Path)
+    parser.add_argument("--expect-stall", action="store_true")
+    parser.add_argument("--periodic", action="store_true")
+    args = parser.parse_args()
+    daemon_path, link_path, filter_path, client_path = args.paths
+    expect_stall = args.expect_stall
     temporary = Path(tempfile.mkdtemp(prefix="pwao-native-fifo."))
     runtime = temporary / "run"
     runtime.mkdir(mode=0o700)
@@ -78,10 +115,15 @@ def main():
             env=environment, stdout=handles["daemon"], stderr=subprocess.STDOUT)
         processes.append(daemon)
         remote.wait_for(lambda: (runtime / "pipewire-ao-0").is_socket(), 5, "native core")
-        filt = subprocess.Popen([str(filter_path)], env=environment, stdin=subprocess.PIPE, text=True,
+        host = [str(filter_path)]
+        if args.chain:
+            host.append(str(args.chain.resolve()))
+            environment["PIPEWIREAO_MODULE_DIR"] += os.pathsep + str(args.chain.resolve().parent)
+        filt = subprocess.Popen(host, env=environment, stdin=subprocess.PIPE, text=True,
             stdout=handles["filter"], stderr=subprocess.STDOUT)
         processes.append(filt)
-        client = subprocess.Popen([str(client_path)], env=environment, stdin=subprocess.PIPE, text=True,
+        command = [str(client_path)] + (["--periodic"] if args.periodic else [])
+        client = subprocess.Popen(command, env=environment, stdin=subprocess.PIPE, text=True,
             stdout=handles["client"], stderr=subprocess.STDOUT)
         processes.append(client)
         remote.wait_for_text(filt, logs["filter"], "READY", 5)
@@ -112,14 +154,29 @@ def main():
                 raise remote.TestFailure("disabled backlog did not leave stable live backlog")
         else:
             remote.wait_for_text(client, logs["client"], "RESULT produced=8 received=7", 5)
+        # Both drivers must become idle after the bounded burst. Allow
+        # outstanding buffer returns to settle before checking quiescence.
+        time.sleep(0.05)
+        activations = remote.read_log(logs["filter"]).count("NATIVE_ACTIVATION")
+        time.sleep(0.1)
+        if remote.read_log(logs["filter"]).count("NATIVE_ACTIVATION") != activations:
+            raise remote.TestFailure("native driver did not become idle")
         # Stop the helper before removing the source pool: removal would correctly
         # invalidate retained inputs and obscure the negative control's outcome.
-        filt.send_signal(signal.SIGTERM)
+        if args.chain:
+            filt.stdin.write("Q")
+            filt.stdin.flush()
+        else:
+            filt.send_signal(signal.SIGTERM)
         helper_status = filt.wait(timeout=5)
         text = remote.read_log(logs["filter"])
         if expect_stall:
             if helper_status != 1 or f"SUMMARY callbacks={after} retained={int(after >= 2)} error=0" not in text:
                 raise remote.TestFailure("disabled-backlog failure was not a clean live stall: " + text)
+        elif args.chain:
+            if helper_status or "RETAINED packet=2" not in text:
+                raise remote.TestFailure(f"chain failed retention or teardown ({helper_status})")
+            check_chain(text)
         elif helper_status != 0 or "RESULT callbacks=8 retained=1" not in text:
             raise remote.TestFailure("native FIFO processing was incomplete: " + text)
         if not expect_stall:
@@ -127,10 +184,23 @@ def main():
             client.stdin.flush()
             if client.wait(timeout=5) != 0:
                 raise remote.TestFailure("native endpoint client failed")
-        sources = [line for line in remote.read_log(logs["client"]).splitlines() if line.startswith("SOURCE ")]
+        client_log = remote.read_log(logs["client"])
+        held = int(initial.split("HELD_OUTPUT_POOL ")[1].splitlines()[0])
+        if ("QUEUED_INPUTS 7" not in text or held != client_log.count("SINK_POOL ") or
+                client_log.count("EMPTY_CAPACITY_RETURN") != held):
+            raise remote.TestFailure("incomplete starvation or capacity return")
+        print(f"activations={activations} ticks={client_log.count('PERIODIC_TICK')} "
+              f"requests={client_log.count('REQUEST_PROCESS')} held={held}")
+        if args.periodic:
+            if "PERIODIC_TICK" not in client_log or "REQUEST_PROCESS" in client_log.splitlines():
+                raise remote.TestFailure("unexpected periodic driver activation")
+        elif "PERIODIC_TICK" in client_log or "REQUEST_PROCESS" not in client_log.splitlines():
+            raise remote.TestFailure("unexpected request driver activation")
+        sources = [line for line in client_log.splitlines() if line.startswith("SOURCE ")]
         if sources != [f"SOURCE {packet}" for packet in range(1, 9)]:
             raise remote.TestFailure("finite source published unexpected original inputs")
-        check_trace(trace, after if expect_stall else 8)
+        if not args.chain:
+            check_trace(trace, after if expect_stall else 8)
         if daemon.poll() is not None:
             raise remote.TestFailure("native core exited during FIFO proof")
         print("native FIFO disabled-backlog stall passed" if expect_stall else

@@ -294,19 +294,19 @@ signal an eventfd-driven downstream loop or a polling downstream loop.
 quantum; `loop.idle` changes how the destination waits for activation. Neither
 changes the ndarray format or buffer ownership.
 
-Standalone `pw_ndarray_filter` clients that consume loss-intolerant row blocks
-set `PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS`. The helper then retains the oldest
-admitted input until one process callback consumes it and uses the negotiated
-fixed buffer pools as bounded back pressure. Clients that omit the flag retain
-the ordinary PipeWire drain-to-latest behavior, which remains suitable for
-observational streams.
+For loss-intolerant row blocks, set `PW_NDARRAY_FILTER_FLAG_FIFO_INPUTS` on
+a standalone `pw_ndarray_filter` or `pipewireao.fifo-inputs=true` on the
+NDArray filter-chain module. Each host retains the oldest admitted input
+until one callback consumes it. The negotiated pools bound the backlog.
+Without FIFO, both hosts retain their drain-to-latest behavior.
 
-When FIFO admission finds another complete input set after a callback, it
-emits PipeWire's standard `RequestProcess` request. A trigger-driven graph must
-use a driver that services that command with another graph cycle; periodic
-drivers can make progress on their next scheduled cycle. This is the ordinary
-PipeWire driver contract rather than a second scheduler inside the ndarray
-helper.
+After a synchronous callback, each FIFO host checks for another runnable
+set of external inputs and requests a graph cycle via `RequestProcess`.
+This matters when a callback keeps an output for reuse without publishing
+it. There may be no output return to wake the graph. If the next cycle
+lacks output capacity, the host keeps its inputs and waits for a buffer
+return. A trigger-driven driver must service process requests. Periodic
+drivers can make progress on their next scheduled cycle.
 
 This design removes the obsolete progressive metadata, progressively mutated
 shared buffers, per-node RTC process flag, and private RTC data loop. The

@@ -35,6 +35,7 @@
 #include <pipewire/filter.h>
 #include <pipewire/ndarray-control.h>
 #include <pipewire/ndarray-dmabuf.h>
+#include <pipewire/ndarray-fifo.h>
 #include <pipewire/ndarray-rdma.h>
 #include <pipewire/ndarray-row-view.h>
 #include <pipewire/impl.h>
@@ -324,6 +325,7 @@ struct impl {
 	bool run_control;
 	bool reset_control;
 	bool fifo_inputs;
+	atomic_bool fifo_process_scheduled;
 	bool independent_inputs;
 	int64_t last_request_token;
 	int64_t completed_token;
@@ -1043,6 +1045,16 @@ static void main_event(void *data, uint64_t count SPA_UNUSED)
 				"ndarray graph process failed: %s", spa_strerror(res));
 		return;
 	}
+	if (impl->fifo_inputs && atomic_exchange_explicit(&impl->fifo_process_scheduled,
+			false, memory_order_acq_rel) && impl->filter != NULL &&
+	    !atomic_load_explicit(&impl->process_failed, memory_order_acquire)) {
+		res = pw_filter_trigger_process(impl->filter);
+		if (res < 0) {
+			pw_filter_set_error(impl->filter, res,
+					"cannot request FIFO process: %s", spa_strerror(res));
+			return;
+		}
+	}
 	if (!atomic_exchange_explicit(&impl->publish_after_process, false,
 			memory_order_acq_rel))
 		return;
@@ -1171,10 +1183,8 @@ static void recycle_cycle_inputs(struct impl *impl)
 	uint32_t i;
 
 	for (i = 0; i < impl->n_inputs; i++)
-		if (impl->input_buffers[i] != NULL) {
-			pw_filter_queue_buffer(impl->inputs[i], impl->input_buffers[i]);
-			impl->input_buffers[i] = NULL;
-		}
+		if (impl->input_buffers[i] != NULL)
+			ndarray_recycle_input(impl->inputs[i], &impl->input_buffers[i]);
 }
 
 static void publish_completed_outputs(struct impl *impl)
@@ -1211,6 +1221,40 @@ static bool input_buffer_absent(const struct pw_buffer *buffer)
 		data->chunk != NULL &&
 		(uintptr_t)data->chunk % _Alignof(struct spa_chunk) == 0 &&
 		data->chunk->offset <= data->maxsize && data->chunk->size == 0;
+}
+
+static struct pw_buffer *dequeue_fifo_input(struct impl *impl, struct port *port)
+{
+	struct pw_buffer *buffer = impl->input_buffers[port->index];
+
+	if (buffer != NULL)
+		return buffer;
+	while ((buffer = pw_filter_dequeue_buffer(port)) != NULL) {
+		if (!impl->independent_inputs || !input_buffer_absent(buffer))
+			break;
+		pw_filter_queue_buffer(port, buffer);
+	}
+	return buffer;
+}
+
+/* A conditional output may stay on loan, so there need not be any output
+ * return to wake the driver. Keep one oldest loan per external data port. */
+static bool fifo_backlog_ready(struct impl *impl)
+{
+	bool any = false, missing = false;
+
+	for (uint32_t i = 0; i < impl->n_inputs; i++) {
+		struct port *port = impl->inputs[i];
+
+		if (port == NULL || (port->flags & SPA_FGN_PORT_FLAG_PARAMETER))
+			continue;
+		impl->input_buffers[i] = dequeue_fifo_input(impl, port);
+		if (impl->input_buffers[i] != NULL)
+			any = true;
+		else if (!(port->flags & SPA_FGN_PORT_FLAG_OPTIONAL))
+			missing = true;
+	}
+	return any && (impl->independent_inputs || !missing);
 }
 
 static bool can_publish(const struct impl *impl, int res)
@@ -1301,6 +1345,7 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 	struct impl *impl = data;
 	bool ready = true;
 	bool have_arrival = false;
+	bool completed = false;
 	uint32_t i;
 	int res;
 
@@ -1324,13 +1369,7 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 			continue;
 		}
 		if (impl->fifo_inputs) {
-			buffer = impl->input_buffers[i];
-			while (buffer == NULL && (next = pw_filter_dequeue_buffer(port)) != NULL) {
-				if (impl->independent_inputs && input_buffer_absent(next))
-					pw_filter_queue_buffer(port, next);
-				else
-					buffer = next;
-			}
+			buffer = dequeue_fifo_input(impl, port);
 		} else {
 			while ((next = pw_filter_dequeue_buffer(port)) != NULL) {
 				if (impl->independent_inputs && input_buffer_absent(next)) {
@@ -1444,10 +1483,19 @@ static void process(void *data, struct spa_io_position *position SPA_UNUSED)
 			if (impl->completion_fd >= 0)
 				pw_filter_cancel_defer(impl->filter);
 			finish_sample(impl, sync_res < 0 ? sync_res : res);
+			completed = true;
 		}
 	}
 	if (ready || !impl->fifo_inputs)
 		recycle_cycle_inputs(impl);
+	if (impl->fifo_inputs && completed &&
+	    !atomic_load_explicit(&impl->process_failed, memory_order_acquire) &&
+	    fifo_backlog_ready(impl)) {
+		res = ndarray_schedule_fifo_process(impl->main_loop, impl->main_event,
+				&impl->fifo_process_scheduled);
+		if (res < 0)
+			finish_sample(impl, res);
+	}
 }
 
 static int prepare_process_thread(struct spa_loop *loop SPA_UNUSED,
@@ -2127,6 +2175,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	atomic_init(&impl->process_error, 0);
 	atomic_init(&impl->process_failed, false);
 	atomic_init(&impl->publish_after_process, false);
+	atomic_init(&impl->fifo_process_scheduled, false);
 	if ((res = pthread_mutex_init(&impl->control_lock, NULL)) != 0) {
 		res = -res;
 		goto error;

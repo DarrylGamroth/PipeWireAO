@@ -38,6 +38,7 @@ struct test_data {
 	atomic_uint produced;
 	atomic_uint received;
 	atomic_bool streaming_reported;
+	bool periodic;
 	bool burst_started;
 	bool cycle_pending;
 	bool retry_pending;
@@ -265,19 +266,34 @@ static void drive(struct test_data *data)
 
 static void burst_tick(void *userdata, uint64_t expirations SPA_UNUSED)
 {
-	drive(userdata);
+	struct test_data *data = userdata;
+
+	if (data->periodic) {
+		if (atomic_load_explicit(&data->received, memory_order_acquire) == 7) {
+			pw_loop_update_timer(pw_main_loop_get_loop(data->loop),
+					data->burst_timer, NULL, NULL, false);
+			return;
+		}
+		if (data->cycle_pending)
+			return;
+		puts("PERIODIC_TICK");
+		fflush(stdout);
+	}
+	drive(data);
 }
 
 static void source_trigger_done(void *userdata)
 {
 	struct test_data *data = userdata;
+
 	data->cycle_pending = false;
 	if (atomic_load_explicit(&data->produced, memory_order_acquire) < 8) {
 		struct timespec delay = { .tv_nsec = 20000000 };
-		pw_loop_update_timer(pw_main_loop_get_loop(data->loop), data->burst_timer,
-				&delay, NULL, false);
+		if (!data->periodic)
+			pw_loop_update_timer(pw_main_loop_get_loop(data->loop), data->burst_timer,
+					&delay, NULL, false);
 	} else {
-		printf("BURST_DONE produced=8\n");
+		puts("BURST_DONE produced=8");
 		fflush(stdout);
 		if (data->retry_pending) {
 			data->retry_pending = false;
@@ -291,9 +307,10 @@ static void source_command(void *userdata, const struct spa_command *command)
 	struct test_data *data = userdata;
 	if (SPA_NODE_COMMAND_ID(command) == SPA_NODE_COMMAND_RequestProcess &&
 	    data->burst_started) {
-		printf("REQUEST_PROCESS\n");
+		printf("REQUEST_PROCESS%s\n", data->periodic ? " ignored" : "");
 		fflush(stdout);
-		drive(data);
+		if (!data->periodic)
+			drive(data);
 	}
 }
 
@@ -326,7 +343,14 @@ static void trigger_source(void *userdata, int fd, uint32_t mask)
 	}
 	if (command == 'B' && !data->burst_started) {
 		data->burst_started = true;
-		drive(data);
+		if (data->periodic) {
+			struct timespec interval = { .tv_nsec = 20000000 };
+			if (pw_loop_update_timer(pw_main_loop_get_loop(data->loop), data->burst_timer,
+					NULL, &interval, false) < 0)
+				quit_with_error(data, "could not start periodic driver");
+		} else {
+			drive(data);
+		}
 	} else if (command == 'Q' &&
 			atomic_load_explicit(&data->produced, memory_order_acquire) == 8 &&
 			atomic_load_explicit(&data->received, memory_order_acquire) == 7) {
@@ -401,8 +425,10 @@ int main(int argc, char *argv[])
 	uint8_t source_pods[4096], sink_pods[4096];
 	int result;
 
-	if (argc != 1) {
-		fprintf(stderr, "usage: %s\n", argv[0]);
+	if (argc == 2 && spa_streq(argv[1], "--periodic"))
+		data.periodic = true;
+	else if (argc != 1) {
+		fprintf(stderr, "usage: %s [--periodic]\n", argv[0]);
 		return 2;
 	}
 	atomic_init(&data.result, 0);

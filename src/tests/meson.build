@@ -260,6 +260,19 @@ test(
   timeout: 30,
 )
 
+ndarray_fifo_ready = executable('pw-test-ndarray-filter-chain-fifo-ready',
+  'test-ndarray-fifo-readiness.c',
+  include_directories: [configinc],
+  dependencies: [spa_dep, dl_lib, mathlib, pipewire_dep, pthread_lib],
+  link_with: ndarray_filter_graph)
+test('pw-test-ndarray-filter-chain-fifo-ready', ndarray_fifo_ready)
+ndarray_fifo_plugin = shared_library('test-ndarray-fifo-plugin',
+  'test-ndarray-fifo-plugin.c', dependencies: [spa_dep])
+ndarray_fifo_chain = shared_library('pipewire-module-test-fifo-chain',
+  'test-ndarray-fifo-chain.c',
+  include_directories: [configinc],
+  dependencies: [spa_dep, dl_lib, mathlib, pipewire_dep, pthread_lib],
+  link_with: ndarray_filter_graph)
 ndarray_fifo_filter = executable('pw-test-ndarray-filter-fifo-filter',
   'test-ndarray-filter-fifo-filter.c',
   dependencies: [pipewire_dep, pthread_lib],
@@ -276,6 +289,9 @@ ndarray_fifo_client = executable('pw-test-ndarray-filter-fifo-client',
   dependencies: [pipewire_dep],
 )
 foreach scenario : [
+  ['pw-test-ndarray-filter-chain-fifo-queued', ndarray_fifo_filter, ['--chain', ndarray_fifo_plugin.full_path()]],
+  ['pw-test-ndarray-filter-chain-fifo-periodic', ndarray_fifo_filter, ['--chain', ndarray_fifo_plugin.full_path(), '--periodic']],
+  ['pw-test-ndarray-filter-fifo-periodic', ndarray_fifo_filter, ['--periodic']],
   ['pw-test-ndarray-filter-fifo-queued', ndarray_fifo_filter, []],
   ['pw-test-ndarray-filter-fifo-no-backlog', ndarray_fifo_no_backlog, ['--expect-stall']],
 ]
@@ -284,7 +300,7 @@ foreach scenario : [
       pipewire_exec.full_path(), pwao_link.full_path(),
       scenario[1].full_path(), ndarray_fifo_client.full_path()] + scenario[2],
     depends: pipewire_daemon_required_modules + [spa_support_lib,
-      pipewire_exec, pwao_link, scenario[1], ndarray_fifo_client],
+      pipewire_exec, pwao_link, scenario[1], ndarray_fifo_client, ndarray_fifo_plugin, ndarray_fifo_chain],
     env: polling_remote_env,
     timeout: 30,
   )

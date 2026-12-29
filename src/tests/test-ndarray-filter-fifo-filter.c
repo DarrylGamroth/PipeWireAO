@@ -16,6 +16,7 @@
 #include <spa/utils/result.h>
 
 #include <pipewire/ndarray-filter.h>
+#include <pipewire/impl-module.h>
 #include "metadata-fixture.h"
 
 /* Observe opaque public handles; all calls still use the native implementation. */
@@ -28,7 +29,7 @@ static void observe_process(void *userdata, struct spa_io_position *position)
 	fflush(stdout);
 	native_process(userdata, position);
 }
-static void *native_output;
+static void *native_input, *native_output;
 static struct pw_filter *capture_new(struct pw_loop *loop, const char *name,
 		struct pw_properties *props, const struct pw_filter_events *events,
 		void *userdata);
@@ -72,11 +73,14 @@ static void *capture_port(struct pw_filter *filter, enum pw_direction direction,
 	void *port = pw_filter_add_port(filter, direction, flags, size, props, params, n_params);
 	if (direction == PW_DIRECTION_OUTPUT)
 		native_output = port;
+	else
+		native_input = port;
 	return port;
 }
 
 struct test_data {
 	struct pw_ndarray_filter *filter;
+	struct pw_main_loop *chain_loop;
 	sigset_t stop_signals;
 	void *retained_output;
 	atomic_uint callbacks;
@@ -165,8 +169,12 @@ static int capacity_action(struct spa_loop *loop SPA_UNUSED,
 			return -ENOBUFS;
 		printf("HELD_OUTPUT_POOL %u\n", data->n_held);
 	} else if (sequence == 'R') {
-		if (data->n_held == 0)
+		struct pw_filter_port_info info;
+		if (data->n_held == 0 ||
+		    pw_filter_get_port_info(native_filter, native_input, &info, sizeof(info)) < 0 ||
+		    info.avail_buffers != 7)
 			return -EINVAL;
+		printf("QUEUED_INPUTS %u\n", info.avail_buffers);
 		for (uint32_t i = 0; i < data->n_held; i++) {
 			data->held[i]->buffer->datas[0].chunk->size = 0;
 			if ((result = pw_filter_queue_buffer(native_output, data->held[i])) < 0)
@@ -191,11 +199,18 @@ static void capacity_control(void *userdata, int fd, uint32_t mask)
 	int result;
 	if (!(mask & SPA_IO_IN) || read(fd, &command, 1) != 1)
 		return;
+	if (command == 'Q' && data->chain_loop) {
+		pw_main_loop_quit(data->chain_loop);
+		return;
+	}
 	result = pw_loop_invoke(pw_filter_get_data_loop(native_filter), capacity_action,
 			(uint32_t)command, NULL, 0, true, data);
 	if (result < 0) {
 		fprintf(stderr, "native capacity action failed: %s\n", spa_strerror(result));
-		pw_ndarray_filter_quit(data->filter);
+		if (data->chain_loop)
+			pw_main_loop_quit(data->chain_loop);
+		else
+			pw_ndarray_filter_quit(data->filter);
 	}
 }
 
@@ -207,6 +222,45 @@ static void *wait_for_stop(void *userdata)
 	if (sigwait(&data->stop_signals, &signal_number) == 0)
 		(void)pw_ndarray_filter_quit(data->filter);
 	return NULL;
+}
+
+static int run_chain(const char *plugin)
+{
+	struct test_data data = { 0 };
+	char *args;
+	pw_init(NULL, NULL);
+	data.chain_loop = pw_main_loop_new(NULL);
+	spa_assert_se(data.chain_loop);
+	struct pw_loop *loop = pw_main_loop_get_loop(data.chain_loop);
+	struct pw_context *context = pw_context_new(loop, NULL, 0);
+	spa_assert_se(context);
+	spa_assert_se(asprintf(&args, "node.name = ndarray-fifo-filter node.reliable = true "
+			"pipewireao.fifo-inputs = true filter.graph = { nodes = [ "
+			"{ type = ndarray name = fifo plugin = \"%s\" label = fifo } ] "
+			"inputs = [ \"fifo:in\" ] outputs = [ \"fifo:out\" ] }", plugin) > 0);
+	struct pw_impl_module *module = pw_context_load_module(context,
+			"libpipewire-module-test-fifo-chain", args, NULL);
+	free(args);
+	spa_assert_se(module);
+	native_filter = pw_context_get_object(context, "fifo.filter");
+	struct port **inputs = pw_context_get_object(context, "fifo.inputs");
+	struct port **outputs = pw_context_get_object(context, "fifo.outputs");
+	spa_assert_se(native_filter && inputs && inputs[0] && outputs && outputs[0]);
+	native_input = inputs[0];
+	native_output = outputs[0];
+	spa_assert_se(pw_loop_add_io(loop, STDIN_FILENO, SPA_IO_IN, false, capacity_control, &data));
+	puts("READY");
+	fflush(stdout);
+	int res = pw_main_loop_run(data.chain_loop);
+	bool failed = pw_filter_get_state(native_filter, NULL) == PW_FILTER_STATE_ERROR;
+	pw_context_set_object(context, "fifo.inputs", NULL);
+	pw_context_set_object(context, "fifo.outputs", NULL);
+	pw_context_set_object(context, "fifo.filter", NULL);
+	pw_impl_module_destroy(module);
+	pw_context_destroy(context);
+	pw_main_loop_destroy(data.chain_loop);
+	pw_deinit();
+	return res < 0 || failed;
 }
 
 int main(int argc, char *argv[])
@@ -259,6 +313,8 @@ int main(int argc, char *argv[])
 	bool stop_thread_started = false;
 	int result, status = 1;
 
+	if (argc == 2)
+		return run_chain(argv[1]);
 	if (argc != 1) {
 		fprintf(stderr, "usage: %s\n", argv[0]);
 		return 2;
