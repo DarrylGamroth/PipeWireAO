@@ -117,6 +117,15 @@ prepared, PipeWire replaces the output buffer pool in place without replacing
 the output endpoint or its compatible link. An installed output buffer's data
 descriptors remain immutable for that buffer-pool generation.
 
+The playback Node MUST publish the effective `queue.storage`,
+`queue.overflow`, and `queue.max-buffers` in its bound Node properties
+before the first input negotiation and retain them across pool changes.
+The module takes these values from the validated top-level settings and
+overwrites any conflicting values in `playback.props`. The capacity is
+the configured queue limit in decimal. Negotiated buffer pools can be
+larger. A client can bind the playback Node and read its info to check
+the policy before linking a producer.
+
 The module publishes the same opaque `pipewireao.queue.id` property on both
 endpoint nodes. Graph clients MUST use that identity when they need to relate
 the output endpoint to its input endpoint; client identity, media name, node

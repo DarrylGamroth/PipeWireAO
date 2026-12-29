@@ -2185,6 +2185,15 @@ static int setup_properties(struct impl *impl, struct pw_properties *props,
 			(result = pw_properties_update_string_checked(impl->playback_props,
 				value, strlen(value), &location)) < 0)
 		return result;
+	/* parse_options accepts only canonical storage and overflow names.
+	 * Publish those and the parsed capacity before the playback node exists. */
+	if ((result = pw_properties_set(impl->playback_props, "queue.storage",
+				pw_properties_get(props, "queue.storage"))) < 0 ||
+			(result = pw_properties_set(impl->playback_props, "queue.overflow",
+				pw_properties_get(props, "queue.overflow"))) < 0 ||
+			(result = pw_properties_setf(impl->playback_props, "queue.max-buffers",
+				"%u", impl->max_buffers)) < 0)
+		return result;
 	name = pw_properties_get(props, PW_KEY_NODE_NAME);
 	if (name == NULL)
 		name = "queue";

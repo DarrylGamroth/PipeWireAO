@@ -43,4 +43,5 @@ jobs:
             pw-test-ndarray-filter-fifo-periodic pw-test-ndarray-filter-fifo-no-backlog \
             pw-test-ndarray-filter-chain-fifo-ready \
             pw-test-ndarray-filter-chain-fifo-queued pw-test-ndarray-filter-chain-fifo-periodic \
-            pw-test-ndarray-filter-chain-teardown
+            pw-test-ndarray-filter-chain-teardown \
+            pipewireao-queue-remote-properties 'pipewireao-queue-remote-policy-*'

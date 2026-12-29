@@ -101,6 +101,8 @@ struct test_data {
     bool admission_rejected;
     struct spa_hook capture_link_listener;
 	bool video;
+	const char *storage, *overflow;
+	uint32_t capacity;
 	bool queue_only;
 	bool pause_source;
 	int done_seq;
@@ -537,7 +539,8 @@ static void endpoint_param_changed(void *user_data, uint32_t id, const struct sp
 	uint32_t count = 0;
 	if (id != SPA_PARAM_Format || param == NULL) return;
 	params[count++] = spa_pod_builder_add_object(&builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-		SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(3), SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
+		SPA_PARAM_BUFFERS_buffers, SPA_POD_Int((int32_t)endpoint->test->capacity + 2),
+		SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
 		SPA_PARAM_BUFFERS_size, SPA_POD_Long((int64_t)PAYLOAD_WORDS * (int64_t)sizeof(uint16_t)),
 		SPA_PARAM_BUFFERS_stride, SPA_POD_Long((int64_t)SAMPLE_STRIDE), SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
 		SPA_PARAM_BUFFERS_metaType, SPA_POD_Int(1u << SPA_META_Header),
@@ -686,6 +689,35 @@ static void sync_core(struct test_data *data)
 	CHECK(data->done_seq == seq);
 }
 
+/* Bind afresh so cached properties cannot hide a key lost at negotiation. */
+static void check_playback_policy(struct test_data *data, const char *stage)
+{
+	struct node_watch watch = { .test = data };
+	char capacity[16];
+	const char *storage, *overflow, *buffers;
+
+	watch.node = pw_registry_bind(data->registry, data->output.id,
+			PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
+	CHECK(watch.node != NULL);
+	pw_node_add_listener(watch.node, &watch.listener, &node_events, &watch);
+	sync_core(data);
+	CHECK(watch.properties != NULL);
+	CHECK(spa_streq(node_diagnostic(&watch, PW_KEY_NODE_NAME), "test.remote-queue-output"));
+	CHECK(spa_streq(node_diagnostic(&watch, PWAO_QUEUE_ID_PROPERTY), data->input_queue_id));
+	storage = node_diagnostic(&watch, "queue.storage");
+	overflow = node_diagnostic(&watch, "queue.overflow");
+	buffers = node_diagnostic(&watch, "queue.max-buffers");
+	snprintf(capacity, sizeof(capacity), "%u", data->capacity);
+	fprintf(stderr, "%s negotiation: playback policy %s %s %s, expected %s %s %s\n",
+			stage, storage, overflow, buffers, data->storage, data->overflow, capacity);
+	CHECK(spa_streq(storage, data->storage));
+	CHECK(spa_streq(overflow, data->overflow));
+	CHECK(spa_streq(buffers, capacity));
+	spa_hook_remove(&watch.listener);
+	pw_proxy_destroy((struct pw_proxy *)watch.node);
+	pw_properties_free(watch.properties);
+}
+
 static uint32_t wait_for_node_id(struct test_data *data,
 		struct endpoint *endpoint)
 {
@@ -740,8 +772,12 @@ int main(int argc, char **argv)
 	uint64_t start, deadline, next_publication, next_diagnostic;
 	bool passed, paused = false;
 
-	CHECK(argc >= 2 && argc <= 8);
-	for (int i = 2; i < argc; i++) {
+	CHECK(argc >= 5);
+	data.storage = argv[2];
+	data.overflow = argv[3];
+	CHECK(spa_atou32(argv[4], &data.capacity, 10));
+	CHECK(data.capacity >= 1 && data.capacity <= 62);
+	for (int i = 5; i < argc; i++) {
 		if (strcmp(argv[i], "--metadata-records") == 0)
 			data.metadata_records = true;
 		else if (strcmp(argv[i], "--header-only") == 0)
@@ -786,6 +822,7 @@ int main(int argc, char **argv)
 	CHECK(data.input.id != 0 && data.output.id != 0);
 	CHECK(data.input.id != data.output.id);
 	CHECK(strcmp(data.input_queue_id, data.output_queue_id) == 0);
+	check_playback_policy(&data, "before");
 	producer_id = wait_for_node_id(&data, &data.producer);
 	observer_id = wait_for_node_id(&data, &data.observer);
 	required_id = wait_for_node_id(&data, &data.required);
@@ -811,6 +848,7 @@ int main(int argc, char **argv)
 	sync_core(&data);
 	wait_for_state(&data, &data.producer, PW_STREAM_STATE_STREAMING);
 	wait_for_state(&data, &data.observer, PW_STREAM_STATE_STREAMING);
+	check_playback_policy(&data, "after");
 	printf("ready producer=%u required=%u capture=%u playback=%u observer=%u record-bytes=%zu\n",
 		producer_id, required_id, data.input.id, data.output.id, observer_id,
 		(size_t)(40 + 64 + 336 + 8 + 8));

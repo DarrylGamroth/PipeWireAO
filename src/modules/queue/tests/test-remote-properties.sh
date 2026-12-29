@@ -15,12 +15,29 @@ if [ "${1:-}" = "--same-loop" ]; then
         "$config" >"$runtime_dir/shared-loop.conf"
     config=$runtime_dir/shared-loop.conf
 fi
+storage=copy
+overflow=drop-oldest
+capacity=1
 if [ "${1:-}" = "--lease" ]; then
     shift
-    sed 's/queue.storage = copy/queue.storage = lease/' \
-        "$config" >"$runtime_dir/lease.conf"
-    config=$runtime_dir/lease.conf
+    storage=lease
+elif [ "${1:-}" = "--policy" ]; then
+    storage=$2
+    overflow=$3
+    capacity=$4
+    shift 4
 fi
+playback=
+if [ "${1:-}" = "--advertise-copy-one" ]; then
+    shift
+    playback='queue.storage = copy queue.overflow = drop-oldest queue.max-buffers = 1'
+fi
+sed -e "s/queue.storage = copy/queue.storage = $storage/" \
+    -e "s/queue.overflow = drop-oldest/queue.overflow = $overflow/" \
+    -e "s/queue.max-buffers = 1/queue.max-buffers = $capacity/" \
+    -e "s/playback.props = {/playback.props = { $playback/" \
+    "$config" >"$runtime_dir/policy.conf"
+config=$runtime_dir/policy.conf
 for option in "$@"; do
     if [ "$option" = "--opaque" ] || [ "$option" = "--opaque-missing" ]; then
         sed '/metadata =/c\        metadata = [ { type = 1022 size = 8 required = true } ]' \
@@ -84,7 +101,7 @@ while [ ! -S "$runtime_dir/$remote_name" ]; do
     sleep 0.01
 done
 
-if ! "$client" "$remote_name" "$@"; then
+if ! "$client" "$remote_name" "$storage" "$overflow" "$capacity" "$@"; then
     cat "$runtime_dir/daemon.log" >&2
     exit 1
 fi
