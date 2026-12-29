@@ -47,6 +47,7 @@ test('pipewireao-queue-remote', shell, suite: 'queue', env: env,
 remote_props = executable('queue-test-remote-properties', 'test-remote-properties.c', dependencies: queue_test_dep)
 foreach name, options : {
   'pipewireao-queue-remote-properties': [],
+  'pipewireao-queue-remote-socket-access': ['--socket-access', '--queue-only'],
   'pipewireao-queue-remote-policy-match': ['--advertise-copy-one', '--queue-only'],
   'pipewireao-queue-remote-policy-capacity': ['--policy', 'copy', 'drop-oldest', '3', '--advertise-copy-one', '--queue-only'],
   'pipewireao-queue-remote-policy-lease': ['--policy', 'lease', 'backpressure', '2', '--advertise-copy-one', '--queue-only'],
