@@ -22,23 +22,13 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gettext meson ninja-build pkg-config cmake zlib1g-dev
+          sudo apt-get install -y --no-install-recommends gettext meson ninja-build pkg-config
           rustup toolchain install 1.100.0 --profile minimal
           rustup override set 1.100.0
-      - name: Build HdrHistogram_c 0.12.1 for stage monitoring
-        run: |
-          git init "$RUNNER_TEMP/hdr-src"
-          git -C "$RUNNER_TEMP/hdr-src" fetch --depth 1 https://github.com/HdrHistogram/HdrHistogram_c.git 30e9ce6ef5dcdc60f9270e1ca03c0966eaaf71d0
-          git -C "$RUNNER_TEMP/hdr-src" checkout --detach FETCH_HEAD
-          cmake -S "$RUNNER_TEMP/hdr-src" -B "$RUNNER_TEMP/hdr-build" -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/hdr" -DCMAKE_INSTALL_LIBDIR=lib -DHDR_HISTOGRAM_BUILD_PROGRAMS=OFF
-          cmake --build "$RUNNER_TEMP/hdr-build" --target install -j4
-          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/hdr/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/hdr/lib" >> "$GITHUB_ENV"
       - name: Configure the graph host
         run: |
           meson setup build -Dauto_features=disabled -Dflatpak=disabled \
-            -Dspa-plugins=enabled -Ddocs=disabled -Dexamples=disabled -Dtests=enabled
+            -Dhdr-histogram=embedded -Dspa-plugins=enabled -Ddocs=disabled -Dexamples=disabled -Dtests=enabled
       - name: Test native graph execution and private-core negotiation
         run: |
           meson test -C build --print-errorlogs \

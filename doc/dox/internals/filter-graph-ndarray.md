@@ -1049,10 +1049,15 @@ loads `libpipewire-module-ndarray-filter-chain`, before creating the graph.
   `PIPEWIREAO_TRACE_GPU=1` or individual step spans with
   `PIPEWIREAO_TRACE_GPU=algorithms`.
 
-For controller histograms, make `hdr_histogram` visible to pkg-config
-before configuring Meson. The graph CI workflow builds HdrHistogram_c
-0.12.1 and runs `pw-test-profile-histogram`. Package the runtime library
-with dynamically linked builds. Without this dependency the filter chain
+Meson checks for a system `hdr_histogram` by default. Use
+`-Dhdr-histogram=system` to require it and package its runtime library.
+The graph CI and PipeWireAO_jll use `-Dhdr-histogram=embedded` to link
+the required parts of HdrHistogram_c 0.12.1 privately into libpipewire-ao.
+The Meson wrap pins the source revision. For offline builds, stage that
+checkout under `subprojects/hdr_histogram` and copy the Meson file from
+`subprojects/packagefiles/hdr_histogram` into it before setup.
+
+With `-Dhdr-histogram=disabled` or no detected library in auto mode, the filter chain
 rejects a histogram attachment, warns and continues processing with stage
 timing disabled. Leave `PIPEWIREAO_PROFILE_STAGES` unset to use detailed
 tracing alone. WFS latency snapshots come from the acquisition producer
