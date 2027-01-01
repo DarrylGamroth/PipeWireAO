@@ -167,6 +167,25 @@ struct spa_fgn_link_info {
  * `measurement-source`. The required path must use current-cycle data.
  */
 int spa_fgn_graph_new(const char *config, struct spa_fgn_graph **graph);
+/** Opt in before activation. The graph owns the returned profiler buffer.
+ * Register SPA_PROFILER_STAGE_WORDS with the filter to include callback
+ * scheduling timestamps for invocations with a single identified input.
+ * With PIPEWIREAO_PROFILE_STAGES=1 register SPA_PROFILER_STAGE_HISTOGRAM_WORDS
+ * instead. The host times each successful CPU dispatch including calls
+ * into filtergraph-rs. A fused dispatch has one elapsed duration.
+ * PIPEWIREAO_TRACE_GPU=1 enables the optional synchronous CUDA timing
+ * extension. Result tag 7 stores elapsed device ns in bits 8..63 of a
+ * successful host record. Host timestamps remain CLOCK_MONOTONIC.
+ * With CUDA timing, PIPEWIREAO_TRACE_GPU_EVERY=N samples all stages
+ * together every N calls starting with the first (default 1).
+ * PIPEWIREAO_TRACE_GPU_ASYNC=1 requires the plugin's take/read extension
+ * and defers collection. A busy reader skips a sample without waiting.
+ */
+#define SPA_FGN_STAGE_TRACE_VERSION 1
+int spa_fgn_graph_trace_stages(struct spa_fgn_graph *graph, const char *owner,
+		uint64_t **words);
+/* Roll back a failed attachment before activation. The buffer must have no readers. */
+int spa_fgn_graph_discard_trace(struct spa_fgn_graph *graph);
 bool spa_fgn_graph_has_independent_inputs(const struct spa_fgn_graph *graph);
 void spa_fgn_graph_free(struct spa_fgn_graph *graph);
 

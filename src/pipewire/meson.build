@@ -117,13 +117,25 @@ if get_option('gpudirect')
   libpipewire_c_args += ['-DPW_HAVE_GPUDIRECT']
 endif
 
+hdr_mode = get_option('hdr-histogram')
+if hdr_mode == 'embedded'
+  hdr_dep = subproject('hdr_histogram').get_variable('hdr_dep')
+elif hdr_mode == 'disabled'
+  hdr_dep = dependency('', required: false)
+else
+  hdr_dep = dependency('hdr_histogram', required: hdr_mode == 'system')
+endif
+if hdr_dep.found()
+  libpipewire_c_args += ['-DHAVE_HDR_HISTOGRAM']
+endif
+
 libpipewire = shared_library(pipewire_name, pipewire_sources,
   version : libversion,
   soversion : soversion,
   c_args : libpipewire_c_args,
   include_directories : [pipewire_inc, configinc, includes_inc],
   install : true,
-  dependencies : rdma_deps + [spa_dep, dl_lib, rt_lib, mathlib, pthread_lib, libintl_dep, atomic_dep, ],
+  dependencies : rdma_deps + [hdr_dep, spa_dep, dl_lib, rt_lib, mathlib, pthread_lib, libintl_dep, atomic_dep, ],
 )
 
 pipewire_dep = declare_dependency(link_with : libpipewire,

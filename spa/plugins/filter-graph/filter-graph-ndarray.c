@@ -153,7 +153,10 @@ struct fgn_publication {
 #endif
 };
 
+#include "stage-trace.h"
+
 struct spa_fgn_graph {
+	struct stage_trace *trace;
 	spa_fgn_device_copy_t device_copy;
 	bool device_prepared;
 	struct fgn_node **nodes;
@@ -1897,6 +1900,100 @@ bool spa_fgn_graph_has_independent_inputs(const struct spa_fgn_graph *graph)
 	return graph != NULL && graph->independent_inputs;
 }
 
+int spa_fgn_graph_trace_stages(struct spa_fgn_graph *graph, const char *owner,
+		uint64_t **words)
+{
+	struct stage_trace *trace;
+	struct stage_buffer *buffer;
+	int res;
+
+	if (!graph || graph->active || graph->trace || !words || !owner || !*owner)
+		return -EINVAL;
+	if (graph->n_nodes > TRACE_STAGES || strlen(owner) >= sizeof(buffer->owner))
+		return -E2BIG;
+	for (uint32_t i = 0; i < graph->n_nodes; i++)
+		if (strlen(graph->order[i]->name) >= sizeof(buffer->names[i]))
+			return -E2BIG;
+	trace = calloc(1, sizeof(*trace));
+	if (!trace)
+		return -ENOMEM;
+	buffer = malloc(sizeof(*buffer));
+	if (!buffer) {
+		free(trace);
+		return -ENOMEM;
+	}
+	memset(buffer, 0, sizeof(*buffer));
+	atomic_init(&buffer->published, 0);
+	buffer->kind = SPA_PROFILER_TIMING_FGN;
+	buffer->stages = graph->n_nodes;
+	strcpy(buffer->owner, owner);
+	for (uint32_t i = 0; i < graph->n_nodes; i++) {
+		const struct fgn_node *node = graph->order[i];
+		size_t offset = strlen(node->name) + 1;
+		memcpy(buffer->names[i], node->name, offset);
+		/* Optional descriptor follows the v1 NUL-terminated node name.
+		 * Always preserve the exact instance name if both do not fit. */
+		if (strlen(node->descriptor->name) < sizeof(buffer->names[i]) - offset)
+			strcpy(buffer->names[i] + offset, node->descriptor->name);
+	}
+	trace->buffer = buffer;
+	const char *monitor = getenv("PIPEWIREAO_PROFILE_STAGES");
+	trace->monitor = monitor && strcmp(monitor, "1") == 0;
+	if (trace->monitor) buffer->paused = 1;
+	trace->every = 1;
+	const char *gpu = getenv("PIPEWIREAO_TRACE_GPU");
+	if (gpu && (strcmp(gpu, "1") == 0 || strcmp(gpu, "algorithms") == 0)) {
+		const char *every = getenv("PIPEWIREAO_TRACE_GPU_EVERY");
+		const char *async = getenv("PIPEWIREAO_TRACE_GPU_ASYNC");
+		bool defer = async && strcmp(async, "1") == 0;
+		bool enabled = false;
+		if (every && (strspn(every, "0123456789") != strlen(every) ||
+				!spa_atou32(every, &trace->every, 10) || trace->every == 0)) {
+			stage_trace_free(trace);
+			return -EINVAL;
+		}
+		for (uint32_t i = 0; i < graph->n_nodes; i++) {
+			void *library = graph->order[i]->library;
+			struct stage_timer *timer = &trace->gpu[i + 1];
+			if (!library)
+				continue;
+			timer->scope = (stage_gpu_timer)dlsym(library, "spa_fgn_cuda_timing_v1");
+			if (!timer->scope)
+				continue;
+			enabled = true;
+			if (strcmp(gpu, "algorithms") == 0)
+				timer->spans = dlsym(library, "spa_fgn_cuda_timing_spans_v1");
+			if (defer || timer->spans) {
+				timer->take = dlsym(library, "spa_fgn_cuda_timing_take_v1");
+				timer->read = dlsym(library, "spa_fgn_cuda_timing_read_v1");
+				if (!timer->take || !timer->read) {
+					stage_trace_free(trace);
+					return -ENOTSUP;
+				}
+			}
+		}
+		trace->gpu[0] = trace->gpu[1];
+		if (!enabled)
+			trace->every = 1;
+		else if (defer && (res = stage_start_reader(trace)) < 0) {
+			stage_trace_free(trace);
+			return res;
+		}
+	}
+	graph->trace = trace;
+	*words = (uint64_t *)buffer;
+	return 0;
+}
+
+int spa_fgn_graph_discard_trace(struct spa_fgn_graph *graph)
+{
+	if (!graph || graph->active)
+		return -EINVAL;
+	stage_trace_free(graph->trace);
+	graph->trace = NULL;
+	return 0;
+}
+
 void spa_fgn_graph_free(struct spa_fgn_graph *graph)
 {
 	uint32_t i;
@@ -1904,6 +2001,7 @@ void spa_fgn_graph_free(struct spa_fgn_graph *graph)
 	if (graph == NULL)
 		return;
 	spa_fgn_graph_deactivate(graph);
+	stage_trace_free(graph->trace);
 	clear_graph_property_transaction(graph);
 	clear_graph_parameter_transaction(graph);
 	struct fgn_publication *pub = &graph->publication;
@@ -3962,7 +4060,7 @@ static int submit_device(struct fgn_node *node, uint64_t stream, spa_fgn_device_
 	return 0;
 }
 
-static int process_cycle(struct spa_fgn_graph *graph,
+static int process_stages(struct spa_fgn_graph *graph, struct stage_trace *trace,
 		struct spa_buffer *const inputs[], uint32_t n_inputs,
 		struct spa_buffer *const outputs[], uint32_t n_outputs, bool checked, uint64_t stream)
 {
@@ -4002,6 +4100,27 @@ static int process_cycle(struct spa_fgn_graph *graph,
 		port->cycle_buffer = inputs[i];
 		if (graph->independent_inputs)
 			separate_camera_reference(port, inputs[i]);
+	}
+	if (trace) {
+		/* Never assign a multi-camera join to an arbitrary input. */
+		const struct spa_meta_header *header = NULL;
+		const struct spa_meta_acquisition_identity *identity = NULL;
+		for (i = 0; i < n_inputs; i++) {
+			if (!inputs[i] || graph->inputs[i]->feedback_source)
+				continue;
+			if (header) {
+				header = NULL;
+				break;
+			}
+			header = spa_buffer_find_meta_data(inputs[i], SPA_META_Header, sizeof(*header));
+			identity = spa_buffer_find_meta_data(inputs[i], SPA_META_AcquisitionIdentity,
+					sizeof(*identity));
+			if (!header)
+				break;
+		}
+		if (header && header->pts > 0 && spa_acquisition_identity_equal(identity, identity) &&
+				identity->sequence == header->seq)
+			stage_frame(trace, identity->generation, header->seq, header->pts);
 	}
 	for (i = 0; i < n_outputs; i++) {
 		if ((res = validate_buffer(outputs[i], graph->outputs[i], true)) < 0)
@@ -4048,7 +4167,11 @@ static int process_cycle(struct spa_fgn_graph *graph,
 	if (publish_graph_parameter_transaction(graph))
 		status |= SPA_FGN_PROCESS_RESULT_PROPS_CHANGED;
 	if (graph->publication.execution.process) {
+		uint64_t start = trace ? stage_begin(trace, 0) : 0;
 		res = process_publication(graph);
+		if (trace)
+			stage_record(trace, 0, start, res == SPA_FGN_GROUP_RETRY ? 4 :
+					res == SPA_FGN_PROCESS_RESULT_PENDING ? 3 : res < 0 ? 2 : 0);
 		if (res == SPA_FGN_PROCESS_RESULT_PENDING)
 			return status | res;
 		if (res == SPA_FGN_GROUP_RETRY && graph->publication.async.submit) {
@@ -4145,8 +4268,11 @@ static int process_cycle(struct spa_fgn_graph *graph,
 				.format = port->format,
 			};
 		}
-		if (!ready || (node->has_retained_input && !fresh_retained_input))
+		if (!ready || (node->has_retained_input && !fresh_retained_input)) {
+			if (trace)
+				stage_record(trace, i + 1, 0, 5);
 			continue;
+		}
 		for (j = 0; j < node->n_inputs; j++)
 			if (node->process_inputs[j].buffer != NULL &&
 			    (res = validate_buffer(node->process_inputs[j].buffer, node->inputs[j], false)) < 0)
@@ -4163,10 +4289,13 @@ static int process_cycle(struct spa_fgn_graph *graph,
 			node->descriptor->set_measurement(node->instance,
 					measurement->flags == SPA_META_RECORD_VALID ? measurement : NULL);
 		}
+		uint64_t start = trace ? stage_begin(trace, i + 1) : 0;
 		res = stream ? submit_device(node, stream, graph->device_copy) :
 			node->descriptor->process(node->instance,
 				node->process_inputs, node->n_inputs,
 				node->process_outputs, node->n_outputs);
+		if (trace)
+			stage_record(trace, i + 1, start, res < 0 ? 2 : stream ? 3 : 0);
 		if (res < 0) {
 			if (res != SPA_FGN_SAMPLE_REJECTED ||
 			    !(node->process_flags & SPA_FGN_PROCESS_FLAG_SAMPLE_REJECTION) ||
@@ -4219,6 +4348,17 @@ static int process_cycle(struct spa_fgn_graph *graph,
 clear_outputs:
 	for (i = 0; i < n_outputs; i++)
 		graph->outputs[i]->cycle_chunk->size = 0;
+	return res;
+}
+
+static int process_cycle(struct spa_fgn_graph *graph,
+		struct spa_buffer *const inputs[], uint32_t n_inputs,
+		struct spa_buffer *const outputs[], uint32_t n_outputs, bool checked, uint64_t stream)
+{
+	struct stage_trace *trace = graph && graph->trace ? stage_sample(graph->trace) : NULL;
+	int res = process_stages(graph, trace, inputs, n_inputs, outputs, n_outputs, checked, stream);
+	if (trace)
+		stage_commit(trace);
 	return res;
 }
 

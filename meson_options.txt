@@ -13,6 +13,11 @@ option('examples',
        description: 'Build examples',
        type: 'feature',
        value: 'enabled')
+option('hdr-histogram',
+       description: 'HdrHistogram_c for controller stage statistics',
+       type: 'combo',
+       choices: ['auto', 'system', 'embedded', 'disabled'],
+       value: 'auto')
 option('tests',
        description: 'Build tests',
        type: 'feature',

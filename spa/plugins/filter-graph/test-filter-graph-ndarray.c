@@ -578,7 +578,15 @@ static void test_process_failure_state_boundary(const char *plugin)
 		input.values[i] = (float)i;
 	inputs[0] = &input.buffer;
 	outputs[0] = &output.buffer;
+	/* A failed profile attachment must leave the graph reusable. */
+	uint64_t *words;
+	assert(spa_fgn_graph_trace_stages(graph, "test", &words) == 0);
+	assert(spa_fgn_graph_trace_stages(graph, "test", &words) == -EINVAL);
+	assert(spa_fgn_graph_discard_trace(graph) == 0);
+	assert(spa_fgn_graph_trace_stages(graph, "test", &words) == 0);
+	assert(spa_fgn_graph_discard_trace(graph) == 0);
 	assert(spa_fgn_graph_activate(graph) == 0);
+	assert(spa_fgn_graph_discard_trace(graph) == -EINVAL);
 
 	/* The first node commits its private call count before the downstream node
 	 * fails. The graph withholds external output but does not roll that state

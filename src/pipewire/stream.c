@@ -25,6 +25,7 @@
 #include "pipewire/pipewire.h"
 #include "pipewire/stream.h"
 #include "pipewire/private.h"
+#include "profile-buffer.h"
 
 PW_LOG_TOPIC_EXTERN(log_stream);
 #define PW_LOG_TOPIC_DEFAULT log_stream
@@ -79,6 +80,8 @@ struct control {
 
 struct stream {
 	struct pw_stream this;
+	struct pw_profile_source *profile;
+	struct pw_profile_source *latency_profile;
 
 	const char *path;
 
@@ -1715,6 +1718,24 @@ static void stream_free(struct pw_stream *stream)
 }
 
 SPA_EXPORT
+int pw_stream_set_profile_buffer(struct pw_stream *stream, uint64_t *words, size_t n_words)
+{
+	struct stream *impl = SPA_CONTAINER_OF(stream, struct stream, this);
+	ensure_loop(impl->main_loop, return -EIO);
+	if (words && n_words && words[0] == SPA_PROFILER_TIMING_LATENCY)
+		return -EINVAL;
+	return profile_source_set(&impl->profile, impl->main_loop, &stream->node, words, n_words, words ? words + 1 : NULL);
+}
+
+SPA_EXPORT
+int pw_stream_set_latency_buffer(struct pw_stream *stream, const uint64_t *words, size_t n_words)
+{
+	struct stream *impl = SPA_CONTAINER_OF(stream, struct stream, this);
+	ensure_loop(impl->main_loop, return -EIO);
+	return profile_source_set(&impl->latency_profile, impl->main_loop, &stream->node, words, n_words, NULL);
+}
+
+SPA_EXPORT
 void pw_stream_destroy(struct pw_stream *stream)
 {
 	struct stream *impl = SPA_CONTAINER_OF(stream, struct stream, this);
@@ -1723,6 +1744,8 @@ void pw_stream_destroy(struct pw_stream *stream)
 
 	pw_log_debug("%p: destroy", stream);
 
+	profile_source_clear(&impl->profile);
+	profile_source_clear(&impl->latency_profile);
 	pw_stream_emit_destroy(stream);
 
 	if (!impl->disconnecting)

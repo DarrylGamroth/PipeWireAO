@@ -270,6 +270,15 @@ pw_filter_new_simple(struct pw_loop *loop,		/**< a \ref pw_loop to use */
 /** Destroy a filter  */
 void pw_filter_destroy(struct pw_filter *filter);
 
+/** Attach SPA_PROFILER_TIMING_WORDS on the main loop. Keep the storage
+ * alive and fixed until destruction or detachment (NULL, 0). For callback
+ * scheduling timestamps use SPA_PROFILER_STAGE_WORDS before connecting.
+ * SPA_PROFILER_STAGE_HISTOGRAM_WORDS additionally enables per-filter HDR
+ * recording (requires HdrHistogram_c, otherwise returns -ENOTSUP). The
+ * filter consumes stage durations at process return, independently of
+ * the detailed trace subscription. Use one serialized producer per filter. */
+int pw_filter_set_profile_buffer(struct pw_filter *filter, uint64_t *words, size_t n_words);
+
 void pw_filter_add_listener(struct pw_filter *filter,
 			    struct spa_hook *listener,
 			    const struct pw_filter_events *events,

@@ -1031,6 +1031,44 @@ time benchmark: it does not model camera arrivals, queueing, deadlines, or
 overload. Run each helper count in a process cpuset with enough distinct
 physical cores and record that mapping; ABI v7 does not assign affinity itself.
 
+## Controller timing
+
+The ndarray filter chain can publish stage statistics and detailed traces
+through the native profiler. Set the following options in the process that
+loads `libpipewire-module-ndarray-filter-chain`, before creating the graph.
+
+- `PIPEWIREAO_PROFILE_STAGES=1` records controller processing time,
+  scheduling delay and successful stage durations in preallocated
+  HdrHistogram_c histograms. A successful fused dispatch contributes one
+  duration for the group. A worker merges intervals every 500 ms and
+  publishes cumulative counts, p50, p99, p99.9, maximum and overflows.
+  Collection continues without a subscriber.
+- `PIPEWIREAO_TRACE_STAGES=1` arms detailed records in a bounded ring.
+  Recording pauses when no profiler subscriber requests detailed timing.
+  The optional CUDA plugin can supply device durations with
+  `PIPEWIREAO_TRACE_GPU=1` or individual step spans with
+  `PIPEWIREAO_TRACE_GPU=algorithms`.
+
+Meson checks for a system `hdr_histogram` by default. Use
+`-Dhdr-histogram=system` to require it and package its runtime library.
+The graph CI and PipeWireAO_jll use `-Dhdr-histogram=embedded` to link
+the required parts of HdrHistogram_c 0.12.1 privately into libpipewire-ao.
+The Meson wrap pins the source revision. For offline builds, stage that
+checkout under `subprojects/hdr_histogram` and copy the Meson file from
+`subprojects/packagefiles/hdr_histogram` into it before setup.
+
+With `-Dhdr-histogram=disabled` or no detected library in auto mode, the filter chain
+rejects a histogram attachment, warns and continues processing with stage
+timing disabled. Leave `PIPEWIREAO_PROFILE_STAGES` unset to use detailed
+tracing alone. WFS latency snapshots come from the acquisition producer
+and can be transported independently.
+
+The profiler global advertises `profiler.modes`. Set the client property
+`profiler.mode` before binding. All four modes receive available histogram
+snapshots. Use `latency` for snapshots alone, `cycles` to add graph cycles,
+`frames` to add detailed timings, or `trace` to add both. An unspecified
+mode selects `trace` for compatibility.
+
 ## Adapter boundaries and remaining work
 
 `libpipewire-module-ndarray-filter-chain` negotiates exact ndarray formats and

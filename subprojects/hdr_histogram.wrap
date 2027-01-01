@@ -1,0 +1,4 @@
+[wrap-git]
+url = https://github.com/HdrHistogram/HdrHistogram_c.git
+revision = 30e9ce6ef5dcdc60f9270e1ca03c0966eaaf71d0
+patch_directory = hdr_histogram

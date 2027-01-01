@@ -12,6 +12,7 @@ Makefile
 subprojects/lua*
 subprojects/wireplumber
 subprojects/media-session
+subprojects/hdr_histogram/
 subprojects/packagecache
 subprojects/googletest*
 subprojects/gtest.wrap

@@ -26,6 +26,7 @@
 #include <spa/filter-graph/filter-graph-ndarray.h>
 #include <spa/param/buffers.h>
 #include <spa/param/ndarray-utils.h>
+#include <spa/param/profiler.h>
 #include <spa/pod/dynamic.h>
 #include <spa/pod/iter.h>
 #include <spa/utils/dict.h>
@@ -2294,8 +2295,25 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 		res = -errno;
 		goto error;
 	}
-	impl->mapped_dmabuf = ndarray_dmabuf_enabled(impl->filter);
 	const struct pw_properties *props = pw_filter_get_properties(impl->filter, NULL);
+	const char *stages = getenv("PIPEWIREAO_TRACE_STAGES");
+	const char *profile = getenv("PIPEWIREAO_PROFILE_STAGES");
+	bool monitor = profile && spa_streq(profile, "1");
+	const char *gpu = getenv("PIPEWIREAO_TRACE_GPU");
+	if (monitor || (stages && spa_streq(stages, "1")) || (gpu && (spa_streq(gpu, "1") || spa_streq(gpu, "algorithms")))) {
+		uint64_t *words;
+		int trace_res = spa_fgn_graph_trace_stages(impl->graph,
+				pw_properties_get(props, PW_KEY_NODE_NAME), &words);
+		if (trace_res == 0) {
+			trace_res = pw_filter_set_profile_buffer(impl->filter, words,
+					monitor ? SPA_PROFILER_STAGE_HISTOGRAM_WORDS : SPA_PROFILER_STAGE_WORDS);
+			if (trace_res < 0)
+				spa_fgn_graph_discard_trace(impl->graph);
+		}
+		if (trace_res < 0)
+			pw_log_warn("stage timing unavailable: %s", spa_strerror(trace_res));
+	}
+	impl->mapped_dmabuf = ndarray_dmabuf_enabled(impl->filter);
 	bool device = pw_properties_get_bool(props, "pipewireao.ndarray.device-rdma", false);
 	bool staged = pw_properties_get_bool(props, "pipewireao.ndarray.staged-rdma", false);
 	if (device || staged) {

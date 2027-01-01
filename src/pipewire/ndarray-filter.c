@@ -2457,6 +2457,12 @@ uint32_t pw_ndarray_filter_get_node_id(const struct pw_ndarray_filter *filter)
 }
 
 SPA_EXPORT
+int pw_ndarray_filter_set_profile_buffer(struct pw_ndarray_filter *filter, uint64_t *words, size_t n_words)
+{
+	return pw_filter_set_profile_buffer(filter->filter, words, n_words);
+}
+
+SPA_EXPORT
 void pw_ndarray_filter_destroy(struct pw_ndarray_filter *filter)
 {
 	free_filter(filter);

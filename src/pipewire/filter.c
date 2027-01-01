@@ -36,6 +36,8 @@
 #include "pipewire/pipewire.h"
 #include "pipewire/filter.h"
 #include "pipewire/private.h"
+#include "profile-buffer.h"
+#include "profile-histogram.h"
 
 PW_LOG_TOPIC_EXTERN(log_filter);
 #define PW_LOG_TOPIC_DEFAULT log_filter
@@ -228,6 +230,9 @@ struct stream {
 
 struct filter {
 	struct pw_filter this;
+	struct pw_profile_source *profile;
+	struct pw_stage_monitor *monitor;
+	uint64_t *stage_words;
 #ifdef PW_ENABLE_DIAGNOSTIC_TRACE
 	struct filter_trace trace;
 #endif
@@ -1898,9 +1903,29 @@ static inline uint32_t update_requested(struct filter *impl, struct stream *s)
 
 static inline void call_process(struct filter *impl)
 {
+	uint64_t *words = impl->stage_words;
+	uint64_t start = 0;
+	if (SPA_UNLIKELY(words != NULL && (impl->monitor || !__atomic_load_n(words + 1, __ATOMIC_RELAXED)))) {
+		const struct pw_node_activation *a = impl->this.node->rt.target.activation;
+		uint64_t *times = words + SPA_PROFILER_TIMING_WORDS;
+		/* A missed sample is preferable to retrying on the data loop. */
+		uint32_t seq = SPA_SEQ_READ(a->signal_time_seq);
+		uint64_t signal = a->signal_time, awake = a->awake_time;
+		if (signal && signal <= awake && (a->server_version < 2 ||
+				(!(seq & 1u) && SPA_SEQ_READ_SUCCESS(seq, SPA_SEQ_READ(a->signal_time_seq))))) {
+			times[0] = signal;
+			times[1] = awake;
+		}
+	}
+	if (impl->monitor)
+		start = get_time_ns(impl->this.node->rt.target.system);
 	if (SPA_LIKELY(impl->rt_callbacks.funcs))
 		spa_callbacks_call_fast(&impl->rt_callbacks, struct pw_filter_events,
 				process, 0, impl->this.node->rt.position);
+	if (impl->monitor)
+		monitor_record(impl->monitor, words, start, get_time_ns(impl->this.node->rt.target.system));
+	if (SPA_UNLIKELY(words != NULL))
+		words[SPA_PROFILER_TIMING_WORDS] = words[SPA_PROFILER_TIMING_WORDS + 1] = 0;
 }
 
 static int flush_queued(struct filter *impl, bool drained, bool output_only)
@@ -2649,6 +2674,44 @@ static void filter_free(struct pw_filter *filter)
 }
 
 SPA_EXPORT
+int pw_filter_set_profile_buffer(struct pw_filter *filter, uint64_t *words, size_t n_words)
+{
+	struct filter *impl = SPA_CONTAINER_OF(filter, struct filter, this);
+	ensure_loop(impl->main_loop, return -EIO);
+	bool histograms = n_words == SPA_PROFILER_STAGE_HISTOGRAM_WORDS;
+	bool scheduling = histograms || n_words == SPA_PROFILER_STAGE_WORDS;
+	if ((scheduling || impl->stage_words) && filter->node)
+		return -EBUSY;
+	if (scheduling && (!words || (words[0] != SPA_PROFILER_TIMING_FGN &&
+			words[0] != SPA_PROFILER_TIMING_JULIA)))
+		return -EINVAL;
+	struct pw_stage_monitor *monitor = NULL;
+	bool tracing = true;
+	if (histograms) {
+		if (!words[2] || words[2] > 64)
+			return -EINVAL;
+		int err = monitor_new(&monitor, impl->main_loop, &filter->node, words);
+		if (err < 0)
+			return err;
+		const char *stages = getenv("PIPEWIREAO_TRACE_STAGES");
+		const char *gpu = getenv("PIPEWIREAO_TRACE_GPU");
+		tracing = (stages && spa_streq(stages, "1")) || (gpu && (spa_streq(gpu, "1") || spa_streq(gpu, "algorithms")));
+		if (!tracing)
+			words[1] = 1;
+	}
+	int res = profile_source_set(&impl->profile, impl->main_loop, &filter->node,
+			tracing ? words : NULL, tracing ? (scheduling ? SPA_PROFILER_TIMING_WORDS : n_words) : 0,
+			tracing && words ? words + 1 : NULL);
+	if (res == 0) {
+		monitor_free(impl->monitor);
+		impl->monitor = monitor;
+		impl->stage_words = scheduling ? words : NULL;
+	} else
+		monitor_free(monitor);
+	return res;
+}
+
+SPA_EXPORT
 void pw_filter_destroy(struct pw_filter *filter)
 {
 	struct filter *impl = SPA_CONTAINER_OF(filter, struct filter, this);
@@ -2659,10 +2722,12 @@ void pw_filter_destroy(struct pw_filter *filter)
 	pw_log_debug("%p: destroy", filter);
 
 	stop_completion(impl);
+	profile_source_clear(&impl->profile);
 	pw_filter_emit_destroy(filter);
 
 	if (!impl->disconnecting)
 		filter_disconnect(impl);
+	monitor_free(impl->monitor);
 
 	spa_list_consume(s, &impl->stream_list, link)
 		free_stream(impl, s);

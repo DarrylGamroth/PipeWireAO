@@ -28,10 +28,11 @@ jobs:
       - name: Configure the graph host
         run: |
           meson setup build -Dauto_features=disabled -Dflatpak=disabled \
-            -Dspa-plugins=enabled -Ddocs=disabled -Dexamples=disabled -Dtests=enabled
+            -Dhdr-histogram=embedded -Dspa-plugins=enabled -Ddocs=disabled -Dexamples=disabled -Dtests=enabled
       - name: Test native graph execution and private-core negotiation
         run: |
           meson test -C build --print-errorlogs \
+            spa-filter-graph-stage-trace pw-test-profile-buffer pw-test-profile-histogram \
             spa-filter-graph-ndarray-c spa-filter-graph-ndarray-group-c \
             spa-filter-graph-ndarray-retained-c \
             spa-filter-graph-ndarray-rust pw-test-ndarray-filter-chain-parameter \

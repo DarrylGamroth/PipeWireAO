@@ -644,6 +644,8 @@ struct pw_node_activation {
 #define PW_NODE_ACTIVATION_FLAG_POLLING		(1<<2)	/* the activation owner polls status;
 							 * producers must not signal its eventfd */
 #define PW_NODE_ACTIVATION_FLAG_ROW_RETURN	(1<<3)	/* wake the driver after target completion */
+#define PW_NODE_ACTIVATION_FLAG_LATENCY	(1<<5)	/* cumulative histogram subscriber */
+#define PW_NODE_ACTIVATION_FLAG_TIMING		(1<<4)	/* node timing subscriber */
 	uint32_t flags;					/* extra flags */
 	struct spa_io_position position;		/* contains current position and segment info.
 							 * extra info is updated by nodes that have set
