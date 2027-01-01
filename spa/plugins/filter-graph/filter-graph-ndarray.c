@@ -1985,6 +1985,15 @@ int spa_fgn_graph_trace_stages(struct spa_fgn_graph *graph, const char *owner,
 	return 0;
 }
 
+int spa_fgn_graph_discard_trace(struct spa_fgn_graph *graph)
+{
+	if (!graph || graph->active)
+		return -EINVAL;
+	stage_trace_free(graph->trace);
+	graph->trace = NULL;
+	return 0;
+}
+
 void spa_fgn_graph_free(struct spa_fgn_graph *graph)
 {
 	uint32_t i;

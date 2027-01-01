@@ -2304,9 +2304,12 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 		uint64_t *words;
 		int trace_res = spa_fgn_graph_trace_stages(impl->graph,
 				pw_properties_get(props, PW_KEY_NODE_NAME), &words);
-		if (trace_res == 0)
+		if (trace_res == 0) {
 			trace_res = pw_filter_set_profile_buffer(impl->filter, words,
 					monitor ? SPA_PROFILER_STAGE_HISTOGRAM_WORDS : SPA_PROFILER_STAGE_WORDS);
+			if (trace_res < 0)
+				spa_fgn_graph_discard_trace(impl->graph);
+		}
 		if (trace_res < 0)
 			pw_log_warn("stage timing unavailable: %s", spa_strerror(trace_res));
 	}

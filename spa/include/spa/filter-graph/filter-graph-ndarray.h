@@ -184,6 +184,8 @@ int spa_fgn_graph_new(const char *config, struct spa_fgn_graph **graph);
 #define SPA_FGN_STAGE_TRACE_VERSION 1
 int spa_fgn_graph_trace_stages(struct spa_fgn_graph *graph, const char *owner,
 		uint64_t **words);
+/* Roll back a failed attachment before activation. The buffer must have no readers. */
+int spa_fgn_graph_discard_trace(struct spa_fgn_graph *graph);
 bool spa_fgn_graph_has_independent_inputs(const struct spa_fgn_graph *graph);
 void spa_fgn_graph_free(struct spa_fgn_graph *graph);
 
