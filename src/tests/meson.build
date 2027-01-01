@@ -594,5 +594,6 @@ if hdr_dep.found()
       dependencies : [pipewire_dep, hdr_dep, mathlib],
       include_directories : [includes_inc],
       c_args : ['-DHAVE_HDR_HISTOGRAM']),
-    depends : [spa_support_lib])
+    depends : [spa_support_lib],
+    env : ['PIPEWIREAO_SPA_PLUGIN_DIR=@0@'.format(spa_dep.get_variable('plugindir'))])
 endif
