@@ -11,6 +11,7 @@ test_apps = [
   'test-interfaces',
   # 'test-remote',
   'test-stream',
+  'test-profile-buffer',
   'test-filter',
   'test-ndarray-filter',
   'test-ndarray-filter-admission',
@@ -585,4 +586,13 @@ if (host_machine.system() == 'linux' and cc.sizeof('void *') == 8 and
     c_args : ['-DPW_HAVE_GPUDIRECT'],
     dependencies : [spa_dep],
     include_directories : [pipewire_inc, includes_inc]))
+endif
+
+if hdr_dep.found()
+  test('pw-test-profile-histogram',
+    executable('pw-test-profile-histogram', 'test-profile-histogram.c',
+      dependencies : [pipewire_dep, hdr_dep, mathlib],
+      include_directories : [includes_inc],
+      c_args : ['-DHAVE_HDR_HISTOGRAM']),
+    depends : [spa_support_lib])
 endif

@@ -14,9 +14,11 @@
 #include <unistd.h>
 
 #include <spa/pod/builder.h>
+#include <spa/pod/iter.h>
 #include <spa/utils/result.h>
 #include <spa/utils/ringbuffer.h>
 #include <spa/param/profiler.h>
+#include <spa/node/event.h>
 
 #define PW_API_PROFILER		SPA_EXPORT
 #include <pipewire/private.h>
@@ -30,6 +32,16 @@
  *
  * Use tools like pw-top and pw-profiler to collect profiling information
  * about the pipewire graph.
+ *
+ * PipeWireAO streams and filters may attach a profiler timing buffer.
+ * Set profiler.mode before binding. All modes receive latency histograms.
+ * "latency" requests only those histograms. "cycles" enables driver hooks,
+ * "frames" requests detailed node timings, and "trace" requests both.
+ * Unspecified means trace.
+ * The main loop collects node events while a profiler is bound. Observers
+ * receive SPA_PROFILER_nodeTiming objects separately from cycle objects.
+ * The module adds the sender's global ID and serial and checks node read
+ * access per subscriber. The cycle interval does not sample node timings.
  *
  * ## Module Name
  *
@@ -131,9 +143,10 @@ struct impl {
 	struct pw_global *global;
 	struct spa_hook global_listener;
 
-	struct spa_list node_list;
+	struct spa_list node_list, sources;
+	uint64_t timing_buffer[SPA_PROFILER_TIMING_MAX_BYTES / 8 + 16];
 
-	uint32_t busy;
+	uint32_t busy, cycles, traces;
 	struct spa_source *flush_event;
 	unsigned int listening:1;
 
@@ -143,7 +156,10 @@ struct impl {
 	uint32_t interval;
 };
 
+enum profile_mode { LATENCY = 0, CYCLES = 1, FRAMES = 2, TRACE = CYCLES | FRAMES };
+
 struct resource_data {
+	enum profile_mode mode;
 	struct impl *impl;
 
 	struct pw_resource *resource;
@@ -194,7 +210,8 @@ static void do_flush_event(void *data, uint64_t count)
 	*p = SPA_POD_INIT_Struct(total);
 
 	spa_list_for_each(resource, &impl->global->resource_list, link)
-		pw_profiler_resource_profile(resource, &p->pod);
+		if (((struct resource_data *)pw_resource_get_user_data(resource))->mode & CYCLES)
+			pw_profiler_resource_profile(resource, &p->pod);
 }
 
 static void update_denom(struct spa_fraction *frac, uint32_t denom)
@@ -375,11 +392,124 @@ static void enable_node_profiling(struct node *n, bool enabled)
 	n->enabled = enabled;
 }
 
+/* Frame sources and controllers can be followers. Keep these main-loop
+ * listeners separate from the driver's realtime cycle hooks. */
+struct timing_source {
+	struct spa_list link;
+	struct impl *impl;
+	struct pw_global *global;
+	struct pw_impl_node *node;
+	struct spa_hook listener;
+};
+
+static void timing_event(void *data, const struct spa_event *event)
+{
+	struct timing_source *s = data;
+	struct impl *impl = s->impl;
+	const struct spa_pod_prop *p;
+	const void *bytes;
+	uint64_t kind;
+	uint32_t len;
+	struct pw_resource *resource;
+	struct spa_pod_frame outer, object, value;
+	struct spa_pod_builder b;
+	struct spa_pod *pod;
+
+	if (!impl->busy || !impl->global || SPA_NODE_EVENT_ID(event) != SPA_NODE_EVENT_User)
+		return;
+	p = spa_pod_find_prop(&event->pod, NULL, SPA_EVENT_NODE_profile);
+	if (!p || spa_pod_get_bytes(&p->value, &bytes, &len) < 0 ||
+			len < 200 || len > SPA_PROFILER_TIMING_MAX_BYTES || len % 8)
+		return;
+	memcpy(&kind, bytes, sizeof(kind));
+	if (kind != SPA_PROFILER_TIMING_LATENCY && kind != SPA_PROFILER_TIMING_HISTOGRAM && !impl->traces)
+		return;
+	/* Identity and access come from the node global, never the producer. */
+	spa_pod_builder_init(&b, impl->timing_buffer, sizeof(impl->timing_buffer));
+	spa_pod_builder_push_struct(&b, &outer);
+	spa_pod_builder_push_object(&b, &object, SPA_TYPE_OBJECT_Profiler, 0);
+	spa_pod_builder_prop(&b, SPA_PROFILER_nodeTiming, 0);
+	spa_pod_builder_push_struct(&b, &value);
+	spa_pod_builder_int(&b, pw_global_get_id(s->global));
+	spa_pod_builder_long(&b, pw_global_get_serial(s->global));
+	spa_pod_builder_bytes(&b, bytes, len);
+	spa_pod_builder_pop(&b, &value);
+	spa_pod_builder_pop(&b, &object);
+	pod = spa_pod_builder_pop(&b, &outer);
+	if (!pod)
+		return;
+	spa_list_for_each(resource, &impl->global->resource_list, link)
+		if ((kind == SPA_PROFILER_TIMING_LATENCY || kind == SPA_PROFILER_TIMING_HISTOGRAM ||
+				(((struct resource_data *)pw_resource_get_user_data(resource))->mode & FRAMES)) &&
+				(pw_global_get_permissions(s->global, pw_resource_get_client(resource)) & PW_PERM_R))
+			pw_profiler_resource_profile(resource, pod);
+}
+
+static const struct pw_impl_node_events timing_events = {
+	PW_VERSION_IMPL_NODE_EVENTS,
+	.event = timing_event,
+};
+
+static void timing_enable(struct timing_source *s, bool enabled)
+{
+	if (s->node->rt.target.activation) {
+		pw_node_activation_update_flag(s->node->rt.target.activation,
+				PW_NODE_ACTIVATION_FLAG_LATENCY, enabled);
+		pw_node_activation_update_flag(s->node->rt.target.activation,
+				PW_NODE_ACTIVATION_FLAG_TIMING, enabled && s->impl->traces);
+	}
+}
+
+static void timing_remove(struct timing_source *s)
+{
+	timing_enable(s, false);
+	spa_hook_remove(&s->listener);
+	spa_list_remove(&s->link);
+	free(s);
+}
+
+static void global_added(void *data, struct pw_global *global)
+{
+	struct impl *impl = data;
+	struct timing_source *s;
+
+	if (!pw_global_is_type(global, PW_TYPE_INTERFACE_Node))
+		return;
+	if ((s = calloc(1, sizeof(*s))) == NULL)
+		return;
+	s->impl = impl;
+	s->global = global;
+	s->node = pw_global_get_object(global);
+	spa_list_append(&impl->sources, &s->link);
+	pw_impl_node_add_listener(s->node, &s->listener, &timing_events, s);
+	timing_enable(s, impl->busy > 0);
+}
+
+static int add_existing(void *data, struct pw_global *global)
+{
+	global_added(data, global);
+	return 0;
+}
+
+static void global_removed(void *data, struct pw_global *global)
+{
+	struct impl *impl = data;
+	struct timing_source *s;
+	spa_list_for_each(s, &impl->sources, link)
+		if (s->global == global) {
+			timing_remove(s);
+			break;
+		}
+}
+
 static void enable_profiling(struct impl *impl, bool enabled)
 {
 	struct node *n;
+	struct timing_source *s;
+	spa_list_for_each(s, &impl->sources, link)
+		timing_enable(s, enabled);
 	spa_list_for_each(n, &impl->node_list, link)
-		enable_node_profiling(n, enabled);
+		enable_node_profiling(n, enabled && impl->cycles);
 }
 
 static void context_driver_added(void *data, struct pw_impl_node *node)
@@ -396,7 +526,7 @@ static void context_driver_added(void *data, struct pw_impl_node *node)
 	spa_list_append(&impl->node_list, &n->link);
 	spa_ringbuffer_init(&n->buffer);
 
-	if (impl->busy > 0)
+	if (impl->cycles > 0)
 		enable_node_profiling(n, true);
 }
 
@@ -426,6 +556,8 @@ static void context_driver_removed(void *data, struct pw_impl_node *node)
 
 static const struct pw_context_events context_events = {
 	PW_VERSION_CONTEXT_EVENTS,
+	.global_added = global_added,
+	.global_removed = global_removed,
 	.driver_added = context_driver_added,
 	.driver_removed = context_driver_removed,
 };
@@ -440,11 +572,14 @@ static void stop_listener(struct impl *impl)
 
 static void resource_destroy(void *data)
 {
-	struct impl *impl = data;
-	if (--impl->busy == 0) {
-		pw_log_info("%p: stopping profiler", impl);
+	struct resource_data *r = data;
+	struct impl *impl = r->impl;
+	impl->traces -= (r->mode & FRAMES) != 0;
+	impl->cycles -= (r->mode & CYCLES) != 0;
+	if (--impl->busy == 0)
 		stop_listener(impl);
-	}
+	else if (impl->listening)
+		enable_profiling(impl, true);
 }
 
 static const struct pw_resource_events resource_events = {
@@ -460,35 +595,53 @@ global_bind(void *object, struct pw_impl_client *client, uint32_t permissions,
 	struct pw_global *global = impl->global;
 	struct pw_resource *resource;
 	struct resource_data *data;
+	const char *mode = pw_properties_get(pw_impl_client_get_properties(client), PW_KEY_PROFILER_MODE);
+	enum profile_mode requested;
+
+	if (!mode || spa_streq(mode, "trace"))
+		requested = TRACE;
+	else if (spa_streq(mode, "cycles"))
+		requested = CYCLES;
+	else if (spa_streq(mode, "frames"))
+		requested = FRAMES;
+	else if (spa_streq(mode, "latency"))
+		requested = LATENCY;
+	else
+		return -EINVAL;
 
 	resource = pw_resource_new(client, id, permissions,
 			PW_TYPE_INTERFACE_Profiler, version, sizeof(*data));
         if (resource == NULL)
                 return -errno;
 
-        data = pw_resource_get_user_data(resource);
-        data->impl = impl;
-        data->resource = resource;
+	data = pw_resource_get_user_data(resource);
+	data->mode = requested;
+	data->impl = impl;
+	data->resource = resource;
 	pw_global_add_resource(global, resource);
 
 	pw_resource_add_listener(resource, &data->resource_listener,
-			&resource_events, impl);
+			&resource_events, data);
 
-	if (++impl->busy == 1) {
-		pw_log_info("%p: starting profiler", impl);
-		enable_profiling(impl, true);
-		impl->listening = true;
-	}
+	impl->busy++;
+	impl->cycles += (requested & CYCLES) != 0;
+	impl->traces += (requested & FRAMES) != 0;
+	impl->listening = true;
+	enable_profiling(impl, true);
 	return 0;
 }
 
 static void impl_destroy(struct impl *impl)
 {
+	struct timing_source *s;
+
 	if (impl->global != NULL)
 		pw_global_destroy(impl->global);
 
 	if (impl->context != NULL)
 		spa_hook_remove(&impl->context_listener);
+	spa_list_consume(s, &impl->sources, link)
+		timing_remove(s);
 
 	if (impl->flush_event != NULL)
 		pw_loop_destroy_source(impl->main_loop, impl->flush_event);
@@ -539,6 +692,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	if (impl == NULL)
 		return -errno;
 
+	spa_list_init(&impl->sources);
 	impl->flush_size = FLUSH_BUFFER + sizeof(struct spa_pod_struct);
 	impl->flush = malloc(impl->flush_size);
 	if (impl->flush == NULL)
@@ -558,6 +712,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	pw_context_add_listener(impl->context,
 			&impl->context_listener,
 			&context_events, impl);
+	pw_context_for_each_global(context, add_existing, impl);
 
 	impl->properties = props;
 	impl->main_loop = pw_context_get_main_loop(impl->context);
@@ -567,6 +722,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	impl->interval = SPA_NSEC_PER_MSEC *
 		pw_properties_get_uint32(props, "profile.interval.ms", DEFAULT_INTERVAL);
 
+	pw_properties_set(props, PW_KEY_PROFILER_MODES, "latency,cycles,trace,frames");
 	impl->global = pw_global_new(context,
 			PW_TYPE_INTERFACE_Profiler,
 			PW_VERSION_PROFILER,

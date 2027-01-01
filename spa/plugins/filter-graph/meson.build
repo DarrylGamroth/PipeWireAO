@@ -7,6 +7,11 @@ ndarray_filter_graph = static_library('spa-filter-graph-ndarray',
 )
 
 if get_option('tests').allowed()
+  if host_machine.system() == 'linux'
+    test('spa-filter-graph-stage-trace', executable('test-filter-graph-stage-trace',
+      'test-stage-trace.c', include_directories : [configinc],
+      dependencies : [spa_dep, pthread_lib]))
+  endif
   spa_filter_graph_plugin_ndarray_example = shared_library('spa-filter-graph-ndarray-example',
     [ 'plugin_ndarray_example.c' ],
     include_directories : [configinc],

@@ -37,6 +37,7 @@ enum spa_event_node {
 	SPA_EVENT_NODE_extra,		/** extra info (String) */
 
 	SPA_EVENT_NODE_START_CUSTOM   	= 0x1000000,
+	SPA_EVENT_NODE_profile,		/**< Bytes, node timing batch */
 };
 
 /**

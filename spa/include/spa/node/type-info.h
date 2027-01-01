@@ -54,6 +54,7 @@ static const struct spa_type_info spa_type_node_event[] = {
 	{ SPA_EVENT_NODE_START, SPA_TYPE_Id, SPA_TYPE_INFO_NODE_EVENT_BASE, spa_type_node_event_id },
 
 	{ SPA_EVENT_NODE_extra, SPA_TYPE_String, SPA_TYPE_INFO_NODE_EVENT_BASE "extra", NULL },
+	{ SPA_EVENT_NODE_profile, SPA_TYPE_Bytes, SPA_TYPE_INFO_NODE_EVENT_BASE "profile", NULL },
 
 	{ 0, 0, NULL, NULL },
 };

@@ -355,6 +355,10 @@ uint32_t pw_ndarray_filter_get_node_id(const struct pw_ndarray_filter *filter);
  */
 void pw_ndarray_filter_destroy(struct pw_ndarray_filter *filter);
 
+/** Attach SPA_PROFILER_TIMING_WORDS on the main loop. Keep the storage
+ * alive and fixed until destruction or detachment (NULL, 0). */
+int pw_ndarray_filter_set_profile_buffer(struct pw_ndarray_filter *filter, uint64_t *words, size_t n_words);
+
 /** \} */
 
 #ifdef __cplusplus

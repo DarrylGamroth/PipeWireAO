@@ -531,6 +531,16 @@ pw_stream_new_simple(struct pw_loop *loop,	/**< a \ref pw_loop to use as the mai
 /** Destroy a stream */
 void pw_stream_destroy(struct pw_stream *stream);
 
+/** Attach SPA_PROFILER_TIMING_WORDS on the main loop. Keep the storage
+ * alive and fixed until destruction or detachment (NULL, 0). */
+int pw_stream_set_profile_buffer(struct pw_stream *stream, uint64_t *words, size_t n_words);
+
+/** Attach SPA_PROFILER_LATENCY_WORDS, SPA_PROFILER_LATENCY_EXTENDED_WORDS
+ * or SPA_PROFILER_LATENCY_HDR_WORDS
+ * independently of the detailed trace.
+ * Same main-loop and storage lifetime requirements as the profile buffer. */
+int pw_stream_set_latency_buffer(struct pw_stream *stream, const uint64_t *words, size_t n_words);
+
 void pw_stream_add_listener(struct pw_stream *stream,
 			    struct spa_hook *listener,
 			    const struct pw_stream_events *events,

@@ -21,6 +21,12 @@ extern "C" {
  */
 #define PW_TYPE_INTERFACE_Profiler		PW_TYPE_INFO_INTERFACE_BASE "Profiler"
 
+/** Client property read when binding. All modes include latency histograms.
+ * "frames" adds frame and stage timings, "cycles" adds graph cycles.
+ * "trace" or no preference requests both. */
+#define PW_KEY_PROFILER_MODE "profiler.mode"
+/** Comma-separated list advertised on the profiler global. */
+#define PW_KEY_PROFILER_MODES "profiler.modes"
 #define PW_VERSION_PROFILER			3
 struct pw_profiler;
 
